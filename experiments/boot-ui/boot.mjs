@@ -1,5 +1,6 @@
 import { createKernel, encodeSnapshot, decodeSnapshot } from '/sdk/web.mjs';
-import { readPanel, touch, home, installWheelInput } from './panel.mjs';
+import { readPanel, touch, home, wake, installWheelInput } from './panel.mjs';
+import { disableAsyncCa, warmSettings } from './warm-setup.mjs';
 
 const canvas = document.querySelector('canvas');
 const ctx = canvas.getContext('2d', { alpha: false });
@@ -9,8 +10,50 @@ const homeButton = document.querySelector('#home');
 const saveButton = document.querySelector('#save');
 const suspendButton = document.querySelector('#suspend');
 const syncButton = document.querySelector('#sync');
+const touchOverlay = document.querySelector('.touch-overlay');
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 let writer, activePointer, frame, pendingLog = '', logTimer;
+let watchdogMs, wakeSequence = 0, ripple;
+const wakeTimers = new Set();
+
+function cancelWakes() {
+  for (const timer of wakeTimers) clearTimeout(timer);
+  wakeTimers.clear();
+}
+
+function watchRelease() {
+  if (watchdogMs === undefined) return;
+  const seq = ++wakeSequence;
+  const timer = setTimeout(async () => {
+    if (clockChange) await clockChange;
+    if (!wakeTimers.delete(timer)) return;
+    appendLog('HID watchdog wake #' + seq + '\n');
+    send(wake(seq));
+  }, watchdogMs);
+  wakeTimers.add(timer);
+}
+
+function showRipple(x, y) {
+  if (!touchOverlay) return;
+  ripple?.remove();
+  ripple = document.createElement('span');
+  ripple.className = 'touch-ripple';
+  ripple.style.left = x + 'px';
+  ripple.style.top = y + 'px';
+  touchOverlay.append(ripple);
+}
+
+function fadeRipple() {
+  if (!ripple) return;
+  const mark = ripple;
+  ripple = undefined;
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const fade = mark.animate([
+    { opacity: 1, scale: 1 },
+    { opacity: 0, scale: reduced ? 1 : 1.25 },
+  ], { duration: 180, easing: 'ease-out' });
+  fade.onfinish = () => mark.remove();
+}
 
 function appendLog(text) {
   console.log(text.trimEnd());
@@ -35,6 +78,7 @@ function showFrame(image, sequence) {
   }
   ctx.putImageData(image, 0, 0);
   if (frame === undefined) canvas.dispatchEvent(new Event('firstframe'));
+  if (frame !== sequence) cancelWakes();
   frame = sequence;
   saveButton.disabled = false;
   updatePanelStatus();
@@ -80,12 +124,18 @@ for (const [type, phase] of [['pointerdown', 0], ['pointermove', 1], ['pointerup
     }
     if (activePointer !== event.pointerId) return;
     const rect = canvas.getBoundingClientRect();
+    const x = event.clientX - rect.left, y = event.clientY - rect.top;
     const clamp = n => Math.max(0, Math.min(1, n));
-    send(touch(phase, clamp((event.clientX - rect.left) / rect.width), clamp((event.clientY - rect.top) / rect.height)));
-    if (phase >= 2) activePointer = undefined;
+    if (phase === 0) showRipple(x, y);
+    send(touch(phase, clamp(x / rect.width), clamp(y / rect.height)));
+    if (phase >= 2) {
+      activePointer = undefined;
+      fadeRipple();
+      if (phase === 2 && event.isTrusted) watchRelease();
+    }
   });
 }
-homeButton.addEventListener('click', async () => {
+async function pressHome() {
   const link = writer;
   if (!link) return;
   homeButton.disabled = true;
@@ -95,7 +145,8 @@ homeButton.addEventListener('click', async () => {
     send(home(false));
     homeButton.disabled = false;
   }
-});
+}
+homeButton.addEventListener('click', pressHome);
 saveButton.addEventListener('click', () => {
   const name = 'unios-frame-' + frame + '.png';
   canvas.toBlob(blob => {
@@ -145,6 +196,8 @@ async function followPanel(vm, signal, preferShared) {
       if (shared) preferShared = false;
     } finally {
       cancelWheel();
+      cancelWakes();
+      fadeRipple();
       writer?.releaseLock();
       writer = undefined;
       homeButton.disabled = true;
@@ -159,7 +212,28 @@ async function followPanel(vm, signal, preferShared) {
 }
 
 let inspectGuest, lastInspection, activeVM;
-let initializingVM;
+let initializingVM, saveSession;
+
+export async function prepareWarmSession(scale) {
+  const checkpoint = saveSession;
+  if (!checkpoint) throw new Error('Warm setup requires a suspendable guest session');
+  const tap = async (x, y) => {
+    const link = writer;
+    if (!link || activePointer !== undefined) throw new Error('Warm setup requires an idle connected panel');
+    beginTouch();
+    if (clockChange) await clockChange;
+    if (link !== writer) throw new Error('Panel disconnected during warm setup');
+    await link.write(touch(0, x, y));
+    await wait(120);
+    if (link !== writer) throw new Error('Panel disconnected during warm setup');
+    await link.write(touch(2, x, y));
+  };
+  await warmSettings({ scale, tap, goHome: pressHome, inspectBoot });
+  const clock = await setGuestSpeed(1);
+  if (clock?.rate !== 1) throw new Error('Warm setup could not enable the 1× guest clock');
+  if (!await syncDisk()) throw new Error('Warm setup disk flush did not complete');
+  if (!await checkpoint(true)) throw new Error('Could not suspend the warm session');
+}
 
 export async function finishInitialization() {
   const vm = initializingVM;
@@ -296,11 +370,30 @@ export async function boot(hostedConfig, options = new URLSearchParams(location.
   if (!Number.isInteger(cpus) || cpus < 1 || cpus > 16) throw new Error('cpus must be an integer from 1 to 16');
   const refresh = options.has('refresh') ? Number(options.get('refresh')) : undefined;
   const scale = options.get('panelScale');
+  const panelSrgb = options.get('panelSrgb') === '1';
   if (scale !== null && !/^[123]$/.test(scale)) throw new Error('panelScale must be 1, 2 or 3');
   if (refresh !== undefined && (!Number.isInteger(refresh) || refresh < 10 || refresh > 240)) {
     throw new Error('refresh must be an integer from 10 to 240 Hz');
   }
   const config = hostedConfig ?? await (await fetch('/config')).json();
+  const watchdog = options.get('hidWatchdog');
+  const watchHid = watchdog !== '0' && (watchdog === '1' || config.hidWake === true);
+  const delay = Number(options.get('hidWatchdogMs') ?? 1500);
+  if (watchHid && (!Number.isInteger(delay) || delay < 1 || delay > 2_147_483_647)) {
+    throw new Error('hidWatchdogMs must be a positive whole number of milliseconds');
+  }
+  const guestOptions = [];
+  if (disableAsyncCa(options)) {
+    guestOptions.push('--guest-env', 'CA_DISABLE_ASYNCHRONOUS=1');
+  }
+  const jitBias = options.get('jitBias');
+  if (jitBias === '1') guestOptions.push('--jit-bias');
+  else if (jitBias !== null && jitBias !== '0') {
+    if (!/^\d+:\d+$/.test(jitBias) || jitBias.split(':').some(value => Number(value) > 0xffffffff)) {
+      throw new Error('jitBias must be 0, 1 or a pair of unsigned 32-bit thresholds (fg:bg)');
+    }
+    guestOptions.push('--jit-bias=' + jitBias);
+  }
   if (options.has('setup') && !config.initializing) throw new Error('Setup requires its own asset server');
   const response = await fetch('/ikernel');
   if (!response.ok) throw new Error('Cannot load ikernel: ' + response.status);
@@ -314,7 +407,8 @@ export async function boot(hostedConfig, options = new URLSearchParams(location.
       const { openSuspendStore } = await import('./suspend.mjs');
       if (!config.buildId) throw new Error('Restart the asset server to enable suspend');
       const pin = JSON.stringify([config.buildId, config.memoryMiB, cpus, refresh, scale,
-        options.has('sharedPanel'), options.has('sampleCpu'), options.get('diagnostics')]);
+        options.has('sharedPanel'), options.has('sampleCpu'), options.get('diagnostics'),
+        ...(panelSrgb ? [panelSrgb] : []), ...(guestOptions.length ? [guestOptions] : [])]);
       try { store = await openSuspendStore({ diskName, pin, encodeSnapshot, decodeSnapshot }); }
       catch (error) { if (options.has('suspend')) throw error; }
       const state = store ? await store.inspect() : 'empty';
@@ -344,9 +438,12 @@ export async function boot(hostedConfig, options = new URLSearchParams(location.
       throw error;
     }
     const connection = new AbortController();
+    watchdogMs = watchHid ? delay : undefined;
+    connection.signal.addEventListener('abort', cancelWakes, { once: true });
     activeVM = vm;
+    const warmApps = saved?.state.warmApps === true;
     if (options.has('setup')) initializingVM = vm;
-    if (options.has('adaptiveClock') && typeof vm.setGuestClockRate === 'function') clockOnTouch = vm;
+    if (!warmApps && options.has('adaptiveClock') && typeof vm.setGuestClockRate === 'function') clockOnTouch = vm;
     syncButton.disabled = false;
     let panel, ended, saving, restoreError, suspended = false;
     try {
@@ -359,7 +456,7 @@ export async function boot(hostedConfig, options = new URLSearchParams(location.
           'for f in private/var/idroid/home-ready private/var/tmp/unios-mach-client.log private/var/tmp/unios-mach-service.log; do if test -f "$f"; then echo "$f"; tail -5 "$f"; fi; done',
           'for f in private/var/log/com.apple.xpc.launchd/launchd.log; do if test -f "$f"; then echo "$f"; tail -12 "$f"; fi; done',
           'ls -l private/var/mobile/Library/SpringBoard/IconState.plist 2>/dev/null',
-          'for name in lsd SpringBoard backboardd Preferences; do for pid in $(pidof "$name"); do echo "TASK $name $pid"; awk \'{print "state", $3, "user_ticks", $14, "sys_ticks", $15, "minor_faults", $10, "major_faults", $12, "threads", $20}\' /proc/"$pid"/stat; grep -E "^(rchar|wchar|read_bytes|write_bytes):" /proc/"$pid"/io; done; done',
+          'for name in lsd SpringBoard backboardd Preferences iconservicesagent; do for pid in $(pidof "$name"); do echo "TASK $name $pid"; awk \'{print "state", $3, "user_ticks", $14, "sys_ticks", $15, "minor_faults", $10, "major_faults", $12, "threads", $20}\' /proc/"$pid"/stat; grep -E "^(rchar|wchar|read_bytes|write_bytes):" /proc/"$pid"/io; done; done',
           'echo PROCESSES; ps -o pid,ppid,comm | tail -250',
           'grep -E "^(MemAvailable|MemFree|SwapFree|SwapTotal):" /proc/meminfo',
         ].join('; '), 'inspect', root], { timeout: 30000 });
@@ -367,15 +464,18 @@ export async function boot(hostedConfig, options = new URLSearchParams(location.
       };
       const args = ['--root', root, '--scratch', '/scratch', '--panel-port', '27042'];
       if (scale !== null) args.push('--panel-scale', scale);
+      if (panelSrgb) args.push('--panel-srgb');
       if (refresh !== undefined) args.push('--refresh', String(refresh));
       if (diagnostics && options.get('diagnostics') !== 'quiet') {
         args.push('--log', options.get('diagnostics') === 'verbose' ? 'load,missing' : 'load');
       }
+      args.push(...guestOptions);
       const child = saved ? await vm.attach(saved.state.sessionId) :
         await vm.spawn('/tmp/ikernel', [...args, '/sbin/launchd'], store ? { detachable: true } : { pty: false });
       if (saved) {
         await store.discard();
         canvas.dataset.resumedSession = child.sessionId;
+        if (warmApps) canvas.dataset.warmSession = '1';
         appendLog('Resumed ikernel session ' + child.sessionId + '\n');
         saved = undefined;
         delete configuration.restore;
@@ -383,17 +483,24 @@ export async function boot(hostedConfig, options = new URLSearchParams(location.
       if (store && child.sessionId) {
         suspendButton.hidden = suspendButton.disabled = false;
         suspendButton.textContent = 'Suspend';
-        suspendButton.onclick = () => {
+        const checkpoint = (warm = warmApps) => {
+          if (saving) return saving;
           suspendButton.disabled = true;
           status.textContent = 'Saving guest memory…';
-          saving = store.save(vm, { sessionId: child.sessionId, root }).then(() => {
+          saving = store.save(vm, { sessionId: child.sessionId, root, ...(warm ? { warmApps: true } : {}) }).then(() => {
             suspended = true;
+            return true;
           }, error => {
             appendLog('Suspend failed: ' + error.message + '\n');
             updatePanelStatus();
             suspendButton.disabled = false;
+            saving = undefined;
+            return false;
           });
+          return saving;
         };
+        saveSession = checkpoint;
+        suspendButton.onclick = () => checkpoint();
       }
       appendLog('Started ikernel, pid ' + child.pid + ', root ' + root + ', guest program /sbin/launchd\n');
       status.textContent = 'Waiting for iDroid panel on port 27042...';
@@ -417,6 +524,7 @@ export async function boot(hostedConfig, options = new URLSearchParams(location.
       connection.abort();
       inspectGuest = undefined;
       initializingVM = undefined;
+      saveSession = undefined;
       activeVM = undefined;
       clockOnTouch = undefined;
       syncButton.disabled = true;

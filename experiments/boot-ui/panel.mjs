@@ -56,6 +56,13 @@ export function home(down) {
   return new Uint8Array(packet.buffer);
 }
 
+export function wake(seq) {
+  const packet = new DataView(new ArrayBuffer(20));
+  packet.setUint32(0, 0x4b574449, true); // IDWK
+  packet.setUint32(4, seq, true);
+  return new Uint8Array(packet.buffer);
+}
+
 export function installWheelInput(canvas, getLink) {
   let drag, timer;
   function finish(cancel = false) {

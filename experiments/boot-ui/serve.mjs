@@ -16,6 +16,7 @@ const files = new Map([
   ['/panel.mjs', path.join(dir, 'panel.mjs')], ['/kernel.wasm', kernel],
   ['/base.cpio', initrd], ['/ikernel', ikernel], ['/root.ext4', disk],
   ['/suspend.mjs', path.join(dir, 'suspend.mjs')],
+  ['/warm-setup.mjs', path.join(dir, 'warm-setup.mjs')], ['/home-frame.mjs', path.join(dir, 'home-frame.mjs')],
   ['/scanout.mjs', path.join(dir, '../launchd/kwemu-scanout/scanout.mjs')],
 ]);
 const diskStat = await stat(disk);
