@@ -1,0 +1,346 @@
+diff --git a/build.zig b/build.zig
+index a0e146f..ce849f9 100644
+--- a/build.zig
++++ b/build.zig
+@@ -44,6 +44,8 @@ pub fn build(b: *std.Build) void {
+     const jit_threshold = b.option(u32, "kwemu-jit-threshold", "kwemu: retired instructions in a block before it is compiled (default: 131072)") orelse 1 << 17;
+     const jit_grow = b.option(u32, "kwemu-jit-grow", "kwemu: exits from a region towards a compiled block before it joins the region (default: 32768 per KiB of the region's module; 0 = never)") orelse 32768;
+     const jit_chain_grow_shift = b.option(u32, "kwemu-jit-chain-grow-shift", "kwemu: exits that stay in compiled code count 2^-N towards region growth (default 0)") orelse 0;
++    const jit_slots = b.option(u32, "kwemu-jit-slots", "kwemu: compiled modules one CPU keeps installed, one table stub each (default: 1024)") orelse 1024;
++    const ten_ops = b.option(u32, "kwemu-ten-ops", "kwemu: op slots of the tenured ring that keeps compiled blocks' ops, a power of two (default: 131072)") orelse 128 * 1024;
+     // wasm atomics in the wasm64 objects, so that a kernel linked with
+     // --shared-memory (wasm-ld refuses objects without atomics and bulk
+     // memory) can include kwemu. With them (core.smp) exclusives and LSE atomics
+@@ -58,8 +60,8 @@ pub fn build(b: *std.Build) void {
+     // in `zig build test`, and the first seed.
+     const a64_fuzz = b.option(u32, "kwemu-a64-fuzz", "kwemu: programs in the A64 tier-vs-reference block fuzz of zig build test (default: 0 = 300)") orelse 0;
+     const a64_fuzz_seed = b.option(u64, "kwemu-a64-fuzz-seed", "kwemu: first seed of the A64 block fuzz (default: 1)") orelse 1;
+-    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, jit_chain_grow_shift, a64_ref, a64_fuzz, a64_fuzz_seed);
+-    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, jit_chain_grow_shift, a64_ref, a64_fuzz, a64_fuzz_seed);
++    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, jit_chain_grow_shift, jit_slots, ten_ops, a64_ref, a64_fuzz, a64_fuzz_seed);
++    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, jit_chain_grow_shift, jit_slots, ten_ops, a64_ref, a64_fuzz, a64_fuzz_seed);
+     const wasm64 = b.resolveTargetQuery(.{
+         .cpu_arch = .wasm64,
+         .os_tag = .freestanding,
+@@ -252,7 +254,7 @@ pub fn build(b: *std.Build) void {
+     test_step.dependOn(&a64_e2e.step);
+ }
+ 
+-fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, jit_chain_grow_shift: u32, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64) *std.Build.Module {
++fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, jit_chain_grow_shift: u32, jit_slots: u32, ten_ops: u32, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64) *std.Build.Module {
+     const o = b.addOptions();
+     o.addOption(bool, "a64_ref", a64_ref);
+     o.addOption(u32, "a64_fuzz", a64_fuzz);
+@@ -262,6 +264,8 @@ fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow
+     o.addOption(u32, "jit_threshold", jit_threshold);
+     o.addOption(u32, "jit_grow", jit_grow);
+     o.addOption(u32, "jit_chain_grow_shift", jit_chain_grow_shift);
++    o.addOption(u32, "jit_slots", jit_slots);
++    o.addOption(u32, "ten_ops", ten_ops);
+     return o.createModule();
+ }
+ 
+diff --git a/include/kw_emu.h b/include/kw_emu.h
+index 6e6c916..2735d4a 100644
+--- a/include/kw_emu.h
++++ b/include/kw_emu.h
+@@ -245,6 +245,18 @@ void kw_host_reset(struct kw_cpu *cpu);
+  *   void kw_host_jit_free(uint32_t slot);
+  */
+ 
++/*
++ * JIT compile threshold of the task about to run (not part of the ABI
++ * version; a no-op without the JIT). 0: the built-in one (131072 retired
++ * instructions per block, raised by a host's compile cost); 1..0x7fffffff:
++ * this one; KW_JIT_SUPPRESS: compile nothing new (code already compiled
++ * still runs, and no slot is taken or evicted). The kernel calls it before
++ * each kw_run() with the current task's value; an unchanged value costs
++ * one compare.
++ */
++#define KW_JIT_SUPPRESS 0xffffffffu
++void kw_set_jit_threshold(struct kw_cpu *cpu, uint32_t threshold);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/a64/jit/tests.zig b/src/a64/jit/tests.zig
+index a0e213e..0faa34a 100644
+--- a/src/a64/jit/tests.zig
++++ b/src/a64/jit/tests.zig
+@@ -597,6 +597,83 @@ test "a64 jit: a host's compile cost raises the threshold of new blocks, one ste
+     st.threshold = 1;
+ }
+ 
++/// The unit tests' host compiles at a block's first pass: make it one that
++/// compiles at the built-in threshold.
++fn notEager(cpu: *Cpu) void {
++    const st = &cpu.priv.jit;
++    st.caps &= ~jc.cap_eager;
++    st.base = @import("kwemu_options").jit_threshold;
++    st.threshold = st.base;
++}
++
++test "a64 jit: a task's own threshold, and a suppressed task compiles nothing new" {
++    if (!jc.enabled) return error.SkipZigTest;
++    const base = @import("kwemu_options").jit_threshold;
++    // The threshold in force follows the task; the host's cost shift moves
++    // only the built-in one.
++    {
++        var m = try Machine.init(t.allocator);
++        defer m.deinit();
++        const st = &m.cpu.priv.jit;
++        notEager(m.cpu);
++        try t.expectEqual(base, st.threshold);
++        jc.setTask(m.cpu, 2048);
++        try t.expectEqual(@as(u32, 2048), st.threshold);
++        try t.expectEqual(@as(u32, 2048), jc.newBlock(m.cpu).st);
++        jc.costShift(st, 2);
++        try t.expectEqual(@as(u32, 2048), st.threshold);
++        jc.setTask(m.cpu, 0);
++        try t.expectEqual(base << 1, st.threshold);
++        jc.setTask(m.cpu, jc.task_suppress);
++        try t.expect(st.suppress);
++        try t.expectEqual(base << 1, st.threshold);
++        jc.setTask(m.cpu, 0x8000_0000); // beyond the countdown's range
++        try t.expect(!st.suppress);
++        try t.expect(st.threshold < jc.compiled);
++    }
++    // 40 passes retire far fewer instructions per block than the built-in
++    // threshold: nothing compiles by default, a low task threshold compiles
++    // (regions span the chain's pages, so a few modules),
++    // also blocks decoded while the default was in force, and the result is
++    // the same either way.
++    const iters = 40;
++    var counts: [3]u64 = undefined;
++    for ([_]u32{ 0, 64, jc.task_suppress }, 0..) |task, k| {
++        var m = try Machine.init(t.allocator);
++        defer m.deinit();
++        notEager(m.cpu);
++        chainProgram(&m, iters);
++        if (task == 64) {
++            try t.expectEqual(@as(u32, mach.EV_BUDGET), m.run(3000));
++            try t.expectEqual(@as(u64, 0), m.cpu.priv.jit.compiles);
++        }
++        jc.setTask(m.cpu, task);
++        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(1 << 30));
++        try t.expectEqual(@as(u64, iters * 19 * chain_adds), m.regs.x[3]);
++        counts[k] = m.cpu.priv.jit.compiles;
++    }
++    try t.expectEqual(@as(u64, 0), counts[0]);
++    try t.expect(counts[1] >= 1);
++    try t.expectEqual(@as(u64, 0), counts[2]);
++    // A suppressed task still runs what is compiled (an eager host compiled
++    // it all in the first run), and takes no slot.
++    var m = try Machine.init(t.allocator);
++    defer m.deinit();
++    chainProgram(&m, 3);
++    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(1 << 30));
++    const st = &m.cpu.priv.jit;
++    const compiles = st.compiles;
++    const entries = st.entries;
++    try t.expect(compiles >= 1);
++    jc.setTask(m.cpu, jc.task_suppress);
++    m.regs.x[1] = 100;
++    m.regs.x[2] = 3;
++    m.regs.pc = 0x10000;
++    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(1 << 30));
++    try t.expectEqual(compiles, st.compiles);
++    try t.expect(st.entries > entries);
++}
++
+ /// Four blocks on four pages in a loop, each a module of its own (regions of
+ /// one member, no growth): A, B, C (which rings a doorbell when x5 = 1 by
+ /// storing x5 at [x6]), D, back to A. Every transfer is between modules.
+diff --git a/src/a64/run.zig b/src/a64/run.zig
+index 11f8d77..40eb5ed 100644
+--- a/src/a64/run.zig
++++ b/src/a64/run.zig
+@@ -135,6 +135,7 @@ pub fn exportAbi() void {
+     @export(&kw_isa_supported, .{ .name = "kw_isa_supported" });
+     @export(&kw_set_isa, .{ .name = "kw_set_isa" });
+     @export(&kw_host_reset, .{ .name = "kw_host_reset" });
++    @export(&kw_set_jit_threshold, .{ .name = "kw_set_jit_threshold" });
+     // Not part of the ABI: the reference loop for differential tests (the
+     // harness's --lockstep and --ref), where the last interrupt or budget
+     // stop was seen (the kernel's profiler), and the counters of a -Dkwemu-stats
+@@ -193,6 +194,10 @@ fn kw_isa_supported() callconv(.c) u64 {
+ fn kw_set_isa(cpu: *Cpu, isa: u64) callconv(.c) u64 {
+     return setIsa(cpu, isa);
+ }
++fn kw_set_jit_threshold(cpu: *Cpu, threshold: u32) callconv(.c) void {
++    const jc = @import("../emu/jitcore.zig");
++    if (jc.enabled) jc.setTask(cpu, threshold);
++}
+ fn kw_host_reset(cpu: *Cpu) callconv(.c) void {
+     kwemu.hostReset(cpu);
+     tier.epochInit(cpu);
+diff --git a/src/emu/jitcore.zig b/src/emu/jitcore.zig
+index 491298a..2e2b0f8 100644
+--- a/src/emu/jitcore.zig
++++ b/src/emu/jitcore.zig
+@@ -71,8 +71,13 @@ const Block = kwemu.Block;
+ 
+ pub const enabled = options.jit and builtin.cpu.arch == .wasm64;
+ 
+-/// Table slots (stub functions) owned by kwemu.
+-pub const npool = 1024;
++/// Table slots (stub functions) owned by kwemu (-Dkwemu-jit-slots).
++pub const npool = options.jit_slots;
++comptime {
++    std.debug.assert(npool >= 1 and npool <= 1 << member_shift);
++}
++/// kw_set_jit_threshold: the task compiles nothing new.
++pub const task_suppress: u32 = std.math.maxInt(u32);
+ /// Module emit buffer.
+ pub const buf_size = 32 * 1024;
+ /// Largest `jl` passed in (keeps `jl << 8` in 63 bits).
+@@ -217,6 +222,16 @@ pub const State = if (enabled) extern struct {
+     cur_slot: u32,
+     /// cap_chain is usable: compiled code enters other modules itself.
+     chain: bool,
++    /// The running task's threshold (kw_set_jit_threshold): 0 = `base`,
++    /// task_suppress = `base` but no compiles or grows, else its own.
++    task: u32,
++    /// The built-in threshold with the host's cost shift (`costShift`).
++    base: u32,
++    /// A block counting down from a higher threshold than the task's counts
++    /// from this one (`ready`); ref_bit - 1 unless the task has its own.
++    cap: u32,
++    /// task == task_suppress, with a JIT.
++    suppress: bool,
+     /// Per pool entry: its table index - slot_base.
+     slot_off: [npool]u16,
+     /// Set by `enter`: the entered block; on return, the block the result
+@@ -327,12 +342,13 @@ fn askHost(st: *State) void {
+     table_ok = st.caps & cap_available != 0 and st.caps & cap_table != 0;
+     simd_ok = st.caps & cap_available != 0 and st.caps & cap_simd != 0;
+     fma_ok = simd_ok and st.caps & cap_fma != 0;
+-    st.threshold = if (st.caps & cap_available == 0)
++    st.base = if (st.caps & cap_available == 0)
+         never
+     else if (st.caps & cap_eager != 0)
+         1
+     else
+         std.math.clamp(options.jit_threshold, 1, ref_bit - 1);
++    applyTask(st);
+     // Compiled code finds pool entry i's table index as slot_base +
+     // slot_off[i] (the linker places the stubs in no particular order).
+     var lo: u32 = std.math.maxInt(u32);
+@@ -355,7 +371,35 @@ fn askHost(st: *State) void {
+ pub fn costShift(st: *State, r: i32) void {
+     if (r <= 0 or st.caps & cap_available == 0 or st.caps & cap_eager != 0) return;
+     const sh: u5 = @intCast(@min(r - 1, max_cost_shift));
+-    st.threshold = std.math.clamp(options.jit_threshold <<| sh, 1, ref_bit - 1);
++    st.base = std.math.clamp(options.jit_threshold <<| sh, 1, ref_bit - 1);
++    applyTask(st);
++}
++
++/// Set `threshold`, `cap` and `suppress` from `task` and `base`. Without a
++/// JIT nothing compiles whatever the task asks.
++fn applyTask(st: *State) void {
++    st.cap = ref_bit - 1;
++    st.suppress = false;
++    st.threshold = st.base;
++    if (st.base == never or st.task == 0) return;
++    if (st.task == task_suppress) {
++        st.suppress = true;
++    } else {
++        st.threshold = std.math.clamp(st.task, 1, ref_bit - 1);
++        st.cap = st.threshold;
++    }
++}
++
++/// kw_set_jit_threshold: the kernel switched to a task with this threshold
++/// (0: the built-in one; task_suppress: compile nothing new). Blocks
++/// decoded from now on count down from it, a block counting from a higher
++/// one counts from it at its next pass, and code already compiled runs
++/// whatever the task. Called before every kw_run: unchanged is one compare.
++pub inline fn setTask(cpu: *Cpu, t: u32) void {
++    const st = &cpu.priv.jit;
++    if (st.task == t) return;
++    st.task = t;
++    applyTask(st);
+ }
+ 
+ /// kw_host_reset: the host that compiled the slots is gone. Forget every
+@@ -448,7 +492,7 @@ fn heatOf(cpu: *Cpu, b: *const Block) u32 {
+     const s = b.jx.st;
+     if (s >= compiled) return std.math.maxInt(u32);
+     if (s == never) return 0;
+-    return cpu.priv.jit.threshold -| s;
++    return cpu.priv.jit.threshold -| @min(s, cpu.priv.jit.cap);
+ }
+ 
+ /// Pool entry + 1 of b's code, 0 = not compiled.
+@@ -1863,6 +1907,12 @@ pub fn Jit(comptime I: type) type {
+         noinline fn compile(cpu: *Cpu, b: *Block) bool {
+             @branchHint(.cold);
+             const st = &cpu.priv.jit;
++            // A suppressed task counts the block down again instead: it
++            // takes no slot and evicts nothing.
++            if (st.suppress) {
++                b.jx.st = st.threshold;
++                return false;
++            }
+             if (!I.supported(I.ops(cpu, b)[0])) {
+                 b.jx.st = never;
+                 st.skips += 1;
+@@ -2018,7 +2068,7 @@ pub fn Jit(comptime I: type) type {
+         noinline fn noteHot(cpu: *Cpu, s: u32, b: *Block) bool {
+             const st = &cpu.priv.jit;
+             // Called on every such exit: only the cheap tests before counting.
+-            if (st.page[s] & page_closed != 0) return false;
++            if (st.page[s] & page_closed != 0 or st.suppress) return false;
+             b.jx.hits += 1;
+             // A grow recompiles the whole region: the bigger it is, the more exits
+             // it takes (grow_threshold per KiB of module).
+@@ -2057,9 +2107,10 @@ pub fn Jit(comptime I: type) type {
+         /// pass towards the threshold and compiles the block once it is hot. One
+         /// load and no store for a block that is never compiled.
+         pub inline fn ready(cpu: *Cpu, b: *Block) Go {
+-            const s = b.jx.st;
+-            if (s >= compiled) return .compiled;
+-            if (s == never) return .interp;
++            const s0 = b.jx.st;
++            if (s0 >= compiled) return .compiled;
++            if (s0 == never) return .interp;
++            const s = @min(s0, cpu.priv.jit.cap);
+             if (s > b.ninsn) {
+                 b.jx.st = s - b.ninsn;
+                 return .interp;
+diff --git a/src/emu/kwemu.zig b/src/emu/kwemu.zig
+index 4e06110..ce3199d 100644
+--- a/src/emu/kwemu.zig
++++ b/src/emu/kwemu.zig
+@@ -147,7 +147,7 @@ const nblocks = 2 * nsets;
+ /// compiled (`tenure`). A full nursery is reset without touching compiled
+ /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
+ /// make room (their code is dropped).
+-const nops = 448 * 1024 - dtlb_extra_ops;
++const nops = 448 * 1024 - dtlb_extra_ops - jit_extra_ops;
+ /// Ops given up for the data TLBs beyond 1024 entries each, the fill log and
+ /// the write-TLB reverse map (544.5 KiB), in steps of 1024 ops: 35K, so that
+ /// KW_CPU_SIZE stays. The nursery shrinks by as much.
+@@ -155,10 +155,21 @@ const dtlb_extra_ops = blk: {
+     const extra: usize = 2 * (dtlb_n - 1024) * @sizeOf(Tlb) + @sizeOf(DLog) + @sizeOf(WRmap);
+     break :blk (extra + 16 * 1024 - 1) / (16 * 1024) * 1024;
+ };
++/// Ops given up for JIT slots beyond 1024 (-Dkwemu-jit-slots): each slot's
++/// bookkeeping in jc.State (owner, members, member ops, page, size, table
++/// offset), in steps of 1024 ops. The nursery shrinks by as much.
++const jit_extra_ops = if (jc.enabled) blk: {
++    const per = 4 + 2 * 2 * jc.max_members + 8 + 2 + 2;
++    const extra: usize = (jc.npool -| 1024) * per;
++    break :blk (extra + 16 * 1024 - 1) / (16 * 1024) * 1024;
++} else 0;
+ /// The tenured ring's size in ops (the nursery has the rest, 285K): it holds
+ /// the compiled set of one run of a Bun-based program, and a smaller
+ /// nursery made npm slower (a64/performance.md, Tenured ring).
+-pub const ten_default = 128 * 1024;
++pub const ten_default = @import("kwemu_options").ten_ops;
++comptime {
++    std.debug.assert(std.math.isPowerOfTwo(ten_default) and ten_default < nops);
++}
+ /// Tenured ops are numbered on from Priv.nursery for good (Block.op; the
+ /// ring position is that number modulo the ring's size, `opIndex`), so a
+ /// number names one copy and a module's member check (jitcore.zig,

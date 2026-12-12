@@ -1,0 +1,282 @@
+diff --git a/.agents/a64.md b/.agents/a64.md
+index 946a7fa..712bc3c 100644
+--- a/.agents/a64.md
++++ b/.agents/a64.md
+@@ -94,8 +94,9 @@ guests), `test/a64-test.mjs`, `test/a64-coverage.mjs`,
+   `[8]u64`) and initialising large structs by value: on wasm each becomes
+   a `memory.copy` or `memory.fill`. Fill such buffers in place through a
+   pointer.
+-  `test/a64-test.mjs` fails if `kwemu.o` or `kwemu-jit.o` imports any
+-  function.
++  `test/a64-test.mjs` checks both objects' function imports. The kernel
++  provides `wasm_cpu_clock_get_monotonic` for CNTVCT_EL0, and a JIT
++  build also uses the JIT host imports.
+ - **Flags.** `nzcv` holds N, Z, C, V in bits 31..28. `addWithCarry(sf, a,
+   b, carry)` returns the result and the flags (pass `~b, 1` for
+   subtraction), `nzLogic` for logical ops, `condHolds(nzcv, cond)`.
+diff --git a/.agents/a64/isa.md b/.agents/a64/isa.md
+index 5ed4279..1555685 100644
+--- a/.agents/a64/isa.md
++++ b/.agents/a64/isa.md
+@@ -17,12 +17,10 @@ kernel never decodes an MRS.
+   allowed, 64-byte blocks), CTR_EL0 (0x8444c004: 64-byte lines, IDC = DIC
+   = 0, so software issues DC CVAU and IC IVAU for new code), CNTFRQ_EL0
+   (1 GHz, as qemu), CNTVCT_EL0.
+-- **CNTVCT_EL0** is the number of instructions this CPU has retired
+-  (`kw_cpu.icount` plus the current run): not wall time, and CPUs do not
+-  agree. The instruction returns `Hart.trap = .counter`; the run loop
+-  supplies the count through `branch.finishCounter` and counts it as
+-  retired (the tier and compiled code hand it back to do the same). The
+-  kernel must not base a vDSO clock on it.
++- **CNTVCT_EL0** reads the kernel's monotonic clock in nanoseconds.
++  The reference loop, tier and compiled code complete the read through
++  `branch.finishCounter`. On SMP a shared floor keeps worker clock
++  rounding from making the value go backwards after migration.
+ - **ID registers** Linux emulates for EL0 (HWCAP_CPUID): MIDR_EL1
+   (0x000f0000, implementer 0, so nothing picks core-specific code),
+   MPIDR_EL1 (0x80000000), REVIDR_EL1 (0), and op0 = 3, op1 = 0, CRn = 0,
+diff --git a/.agents/kernel.md b/.agents/kernel.md
+index 3fd0fc0..89813fc 100644
+--- a/.agents/kernel.md
++++ b/.agents/kernel.md
+@@ -163,9 +163,8 @@ a patch re-export.
+ - kwemu polls `*irq_pending` (`&wasm_host_irqs`, or the CPU's word on SMP)
+   on entry and at every block end, so at least every 64 instructions, and
+   returns `KW_EV_INTERRUPT`.
+-- `CNTVCT_EL0` counts this CPU's retired instructions (`CNTFRQ_EL0` says 1
+-  GHz), not wall time; hence no vDSO, and `clock_gettime` is a real
+-  syscall (musl and glibc fall back to it without `AT_SYSINFO_EHDR`).
++- `CNTVCT_EL0` reads `wasm_cpu_clock_get_monotonic()` at 1 GHz.
++  Guest `clock_gettime` uses a syscall (there is no vDSO).
+ - kwemu answers every MRS that arm64 Linux allows or emulates at EL0
+   (MIDR_EL1 0x000f0000, MPIDR, REVIDR, the ID_AA64* space with Linux's EL0
+   view, ID_AA64ISAR0_EL1 from the enabled features), so the kernel
+diff --git a/src/a64/branch.zig b/src/a64/branch.zig
+index 36cf61f..23e2005 100644
+--- a/src/a64/branch.zig
++++ b/src/a64/branch.zig
+@@ -6,7 +6,7 @@
+ //! no FEAT_PAuth/FEAT_BTI); barriers (CLREX, DMB, DSB, ISB); cache
+ //! maintenance EL0 may use (DC ZVA, DC CVAU/CVAC/CIVAC, IC IVAU); MRS/MSR of
+ //! the EL0 system registers Linux allows (`sysreg`), including CNTVCT_EL0
+-//! (retired instructions, see `finishCounter`), CNTFRQ_EL0 and the ID
++//! (monotonic nanoseconds, see `finishCounter`), CNTFRQ_EL0 and the ID
+ //! registers Linux emulates for EL0 (`idReg`).
+ //!
+ //! ILLEGAL: HVC, SMC, HLT, DCPS, ERET, DRPS, UDF (decode.zig), the PAC
+@@ -113,7 +113,7 @@ fn system(s: c.St, inst: u32) c.Error!c.Exit {
+     const v = sysreg(op0, op1, crn, crm, op2) orelse return c.ill(s, inst);
+     if (l) {
+         if (v == .cntvct_el0) {
+-            // The run loop knows the count: it calls finishCounter.
++            // Sample once when the run loop retires this MRS, including a JIT hand-back.
+             s.h.trap = .counter;
+             s.h.trap_val = rt;
+             return .trap;
+@@ -146,11 +146,16 @@ fn system(s: c.St, inst: u32) c.Error!c.Exit {
+     return .next;
+ }
+ 
+-/// Complete an MRS CNTVCT_EL0 (Hart.trap == .counter, Hart.trap_val = Rt):
+-/// `now` is the number of instructions this CPU retired before it
+-/// (kw_cpu.icount plus the current run's). The caller counts it as retired.
+-pub fn finishCounter(s: c.St, now: u64) void {
+-    c.setX(s, @intCast(s.h.trap_val), now);
++// arch/wasm's WASI monotonic clock. The standalone harness supplies its own clock.
++extern fn wasm_cpu_clock_get_monotonic() u64;
++var last_counter: u64 align(8) = 0;
++
++/// Complete an MRS CNTVCT_EL0 when it retires. Browser workers can round
++/// their clock readings differently. Keep one floor in shared kernel memory.
++pub fn finishCounter(s: c.St) void {
++    const now = wasm_cpu_clock_get_monotonic();
++    const ticks = if (core.smp) @max(now, @atomicRmw(u64, &last_counter, .Max, now, .monotonic)) else now;
++    c.setX(s, @intCast(s.h.trap_val), ticks);
+     s.r.pc +%= 4;
+ }
+ 
+@@ -161,10 +166,7 @@ pub const zva_bytes: u64 = 64;
+ /// CWG 4, PIPT I-cache, IDC = DIC = 0 (software must clean and invalidate
+ /// to make new code visible: IC IVAU is the point where decoded code goes).
+ pub const ctr: u64 = 0x8444_c004;
+-/// CNTFRQ_EL0: the nominal frequency of CNTVCT_EL0, 1 GHz (the value
+-/// ARMv8.6 fixes). CNTVCT_EL0 counts retired instructions, not time: one
+-/// tick per instruction, per CPU (CPUs do not agree), so it is neither wall
+-/// time nor synchronised. The kernel must not build a vDSO clock on it.
++/// CNTFRQ_EL0: one CNTVCT_EL0 tick per nanosecond.
+ pub const cntfrq: u64 = 1_000_000_000;
+ /// MIDR_EL1 as Linux's EL0 emulation reports it: implementer 0 (reserved
+ /// for software use), architecture 0xf, so no software picks core-specific
+diff --git a/src/a64/machine.zig b/src/a64/machine.zig
+index 585ef0a..c586ccf 100644
+--- a/src/a64/machine.zig
++++ b/src/a64/machine.zig
+@@ -38,6 +38,12 @@ pub const EV_INTERRUPT = 6;
+ /// svc #0
+ pub const svc0: u32 = 0xd400_0001;
+ 
++// A controlled clock keeps tier/reference register comparisons deterministic.
++pub var clock_ns: u64 = 1;
++fn clockNs() callconv(.c) u64 {
++    return clock_ns;
++}
++
+ pub const Machine = struct {
+     gpa: std.mem.Allocator,
+     mem: []align(4096) u8,
+@@ -50,6 +56,9 @@ pub const Machine = struct {
+         return initSize(gpa, 2 << 20);
+     }
+     pub fn initSize(gpa: std.mem.Allocator, size: usize) !Machine {
++        comptime {
++            @export(&clockNs, .{ .name = "wasm_cpu_clock_get_monotonic" });
++        }
+         const mem = try gpa.alignedAlloc(u8, .fromByteUnits(4096), size);
+         @memset(mem, 0);
+         const cpu_mem = try gpa.alignedAlloc(u8, .fromByteUnits(8), kwemu.cpu_size);
+diff --git a/src/a64/run.zig b/src/a64/run.zig
+index 68320f1..11f8d77 100644
+--- a/src/a64/run.zig
++++ b/src/a64/run.zig
+@@ -88,8 +88,7 @@ pub fn runRef(cpu: *Cpu, regs: *Regs) u32 {
+             },
+             .jump => left -= 1,
+             .trap => if (h.trap == .counter) {
+-                // MRS CNTVCT_EL0: retires with the instructions retired before it.
+-                branch.finishCounter(s, cpu.icount +% (start - left));
++                branch.finishCounter(s);
+                 left -= 1;
+                 since_poll += 1;
+                 if (since_poll < poll_every) continue;
+diff --git a/src/a64/tests_excl.zig b/src/a64/tests_excl.zig
+index 181b3ea..56ed7f6 100644
+--- a/src/a64/tests_excl.zig
++++ b/src/a64/tests_excl.zig
+@@ -322,7 +322,10 @@ test "a64 excl: 128-bit STXP is atomic between threads (shared-memory scheme)" {
+ 
+ // ---- system space (branch.zig) ---------------------------------------------------
+ 
+-test "a64 system: CNTVCT_EL0 counts retired instructions, CNTFRQ_EL0" {
++test "a64 tier: CNTVCT_EL0 reads the shared nanosecond clock, CNTFRQ_EL0" {
++    const start_ns = 8_000_000_000;
++    mach.clock_ns = start_ns;
++    defer mach.clock_ns = 1;
+     var m = try Machine.init(t.allocator);
+     defer m.deinit();
+     m.code(0x10000, &.{
+@@ -335,14 +338,27 @@ test "a64 system: CNTVCT_EL0 counts retired instructions, CNTFRQ_EL0" {
+         svc0,
+     });
+     try t.expectEqual(@as(u32, mach.EV_BUDGET), m.run(5)); // stops after x1's read
+-    try t.expectEqual(@as(u64, 3), m.regs.x[0]);
+-    try t.expectEqual(@as(u64, 4), m.regs.x[1]);
++    try t.expectEqual(@as(u64, start_ns), m.regs.x[0]);
++    try t.expectEqual(@as(u64, start_ns), m.regs.x[1]);
+     try t.expectEqual(@as(u64, 0x10014), m.regs.pc);
+     try t.expectEqual(@as(u64, 5), m.cpu.icount);
++    mach.clock_ns += 60_000_000;
+     try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+-    try t.expectEqual(@as(u64, branch.cntfrq), m.regs.x[2]);
+-    try t.expectEqual(@as(u64, 7), m.regs.x[3]);
++    try t.expectEqual(@as(u64, 1_000_000_000), m.regs.x[2]);
++    try t.expectEqual(mach.clock_ns, m.regs.x[3]);
+     try t.expectEqual(@as(u64, 9), m.cpu.icount);
++
++    var other = try Machine.init(t.allocator);
++    defer other.deinit();
++    other.code(0x10000, &.{ mrs(3, 3, 14, 0, 2, 0), svc0 });
++    try t.expectEqual(@as(u32, mach.EV_SYSCALL), other.runRef(2));
++    try t.expectEqual(m.regs.x[3], other.regs.x[0]);
++    if (core.smp) {
++        mach.clock_ns -= 250;
++        other.regs.pc = 0x10000;
++        try t.expectEqual(@as(u32, mach.EV_SYSCALL), other.run(2));
++        try t.expectEqual(m.regs.x[3], other.regs.x[0]);
++    }
+     // straight-line counter reads still poll for interrupts at least every
+     // 64 instructions (the guest raises it: irq_pending is in its memory)
+     m.mapData(0x20000, 1);
+diff --git a/src/a64/tier.zig b/src/a64/tier.zig
+index 920aae3..f3a75f8 100644
+--- a/src/a64/tier.zig
++++ b/src/a64/tier.zig
+@@ -320,7 +320,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
+                 },
+                 .trap => {
+                     if (h.trap == .counter) {
+-                        branch.finishCounter(s, cpu.icount +% (start - left));
++                        branch.finishCounter(s);
+                         left -= 1;
+                         continue;
+                     }
+@@ -428,9 +428,8 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
+                 return trapEvent(cpu, regs);
+             },
+             .counter => {
+-                // MRS CNTVCT_EL0: retires with the instructions retired before it.
+                 regs.pc = pcAt(cpu, blk, k);
+-                branch.finishCounter(s, cpu.icount +% (start - left));
++                branch.finishCounter(s);
+                 left -= 1;
+             },
+             .stop => {
+diff --git a/src/emu/harness.zig b/src/emu/harness.zig
+index 077379f..afd9891 100644
+--- a/src/emu/harness.zig
++++ b/src/emu/harness.zig
+@@ -88,6 +88,12 @@ pub const Stats = struct {
+     slices: u64 = 0,
+ };
+ 
++// Only one machine runs at a time, including the two lockstep machines.
++var running: *Machine = undefined;
++export fn wasm_cpu_clock_get_monotonic() u64 {
++    return running.now();
++}
++
+ pub const Machine = struct {
+     host: Host,
+     opt: Options,
+@@ -369,6 +375,7 @@ pub const Machine = struct {
+ 
+     /// One kw_run (or reference) call with `budget`; returns the event kind.
+     fn step(m: *Machine, budget: u64) u32 {
++        running = m;
+         m.cpu.budget = budget;
+         return if (m.opt.ref) kw_debug_run_ref(m.cpu, &m.regs) else kw.kw_run(m.cpu, &m.regs);
+     }
+diff --git a/src/tests_a64_wasm.zig b/src/tests_a64_wasm.zig
+index 80cd6bd..3ec2124 100644
+--- a/src/tests_a64_wasm.zig
++++ b/src/tests_a64_wasm.zig
+@@ -13,6 +13,7 @@ export fn kwemu_test_compile_hook() void {
+ 
+ test {
+     _ = @import("a64/tier_tests.zig");
++    _ = @import("a64/tests_excl.zig");
+     _ = @import("a64/jit/emit.zig");
+     _ = jit_tests;
+     _ = @import("emu/kwemu.zig"); // kw_debug_cpu_of_jit_buf
+diff --git a/test/a64-test.mjs b/test/a64-test.mjs
+index fc60454..562e4fe 100644
+--- a/test/a64-test.mjs
++++ b/test/a64-test.mjs
+@@ -50,15 +50,15 @@ let failed = 0;
+ 
+ // ---- wasm64 object: only the imports the kernel link provides -----------------
+ // (kwemu.o as built, and kwemu-jit.o: the same with the JIT tier, which
+-// imports the JIT host and nothing else; a large struct copy there becomes
++// also imports the JIT host; a large struct copy there becomes
+ // a memcpy call the kernel does not link).
+ for (const name of ["kwemu.o", "kwemu-jit.o"]) {
+   const obj = await WebAssembly.compile(await readFile(join(prefix, "lib", name)));
+-  const bad = WebAssembly.Module.imports(obj).filter((i) => i.kind === "function" && !i.name.startsWith("kw_host_jit_"));
++  const bad = WebAssembly.Module.imports(obj).filter((i) => i.kind === "function" && !(i.module === "env" && i.name === "wasm_cpu_clock_get_monotonic") && !i.name.startsWith("kw_host_jit_"));
+   if (bad.length) {
+     failed++;
+     console.log(`FAIL a64 ${name} imports functions: ${bad.map((i) => i.name).join(", ")} (u128 shifts/multiplies, struct copies of 64 bytes or more? see src/a64/common.zig)`);
+-  } else console.log(`ok   a64 ${name} imports no functions`);
++  } else console.log(`ok   a64 ${name} imports only kernel-provided functions`);
+ }
+ 
+ // ---- runners ------------------------------------------------------------------

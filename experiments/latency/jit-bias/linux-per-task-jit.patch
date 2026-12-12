@@ -1,0 +1,152 @@
+diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
+index 6e6c916..2735d4a 100644
+--- a/arch/wasm/include/asm/kw_emu.h
++++ b/arch/wasm/include/asm/kw_emu.h
+@@ -245,6 +245,18 @@ void kw_host_reset(struct kw_cpu *cpu);
+  *   void kw_host_jit_free(uint32_t slot);
+  */
+ 
++/*
++ * JIT compile threshold of the task about to run (not part of the ABI
++ * version; a no-op without the JIT). 0: the built-in one (131072 retired
++ * instructions per block, raised by a host's compile cost); 1..0x7fffffff:
++ * this one; KW_JIT_SUPPRESS: compile nothing new (code already compiled
++ * still runs, and no slot is taken or evicted). The kernel calls it before
++ * each kw_run() with the current task's value; an unchanged value costs
++ * one compare.
++ */
++#define KW_JIT_SUPPRESS 0xffffffffu
++void kw_set_jit_threshold(struct kw_cpu *cpu, uint32_t threshold);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+index 3ab8f41..6e7aa05 100644
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -54,6 +54,13 @@ struct thread_struct {
+ 	int (*park_fn)(void *);	/* kernel thread: re-enters its loop */
+ 	void *park_arg;
+ 	int park_state;		/* KW_PARK_* (asm/park.h) */
++	/*
++	 * kwemu's JIT compile threshold for this task (kw_set_jit_threshold(),
++	 * set before each kw_run()): 0 = built-in, KW_JIT_SUPPRESS = compile
++	 * nothing new. PR_SET_KW_JIT_THRESHOLD; inherited by fork and clone,
++	 * kept across exec.
++	 */
++	unsigned int kw_jit_threshold;
+ #ifdef CONFIG_SMP
+ 	/* The CPU whose host thread holds the task's wasm stack (process.c). */
+ 	int stack_cpu;
+@@ -88,6 +95,17 @@ long get_tagged_addr_ctrl(struct task_struct *task);
+ #define SET_TAGGED_ADDR_CTRL(arg)	set_tagged_addr_ctrl(current, arg)
+ #define GET_TAGGED_ADDR_CTRL()		get_tagged_addr_ctrl(current)
+ 
++/*
++ * prctl(PR_SET_KW_JIT_THRESHOLD, threshold, 0, 0, 0): the calling thread's
++ * kwemu JIT threshold (0 = built-in, 1..0x7fffffff, 0xffffffff = compile
++ * nothing new). prctl(PR_GET_KW_JIT_THRESHOLD, ptr, 0, 0, 0) stores it as a
++ * u32 at ptr; with ptr 0 it returns it, 0x7fffffff for 0xffffffff.
++ */
++#define PR_SET_KW_JIT_THRESHOLD	0x574b4a54
++#define PR_GET_KW_JIT_THRESHOLD	0x574b4a55
++long kw_set_jit_threshold_ctrl(unsigned long threshold);
++long kw_get_jit_threshold_ctrl(unsigned long uptr);
++
+ static inline unsigned long __get_wchan(struct task_struct *p)
+ {
+ 	return 0;
+diff --git a/arch/wasm/kernel/kwemu_stub.c b/arch/wasm/kernel/kwemu_stub.c
+index f47a82d..c4949e8 100644
+--- a/arch/wasm/kernel/kwemu_stub.c
++++ b/arch/wasm/kernel/kwemu_stub.c
+@@ -43,6 +43,7 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa)
+ }
+ 
+ void kw_host_reset(struct kw_cpu *cpu) { }
++void kw_set_jit_threshold(struct kw_cpu *cpu, uint32_t threshold) { }
+ 
+ u32 kw_debug_last_stop(struct kw_cpu *cpu, u64 *block)
+ {
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+index b7e108d..075a7ad 100644
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -23,6 +23,7 @@
+ #include <linux/seq_file.h>
+ #include <linux/sizes.h>
+ #include <linux/slab.h>
++#include <linux/uaccess.h>
+ #include <asm/entry.h>
+ #include <asm/kw_emu.h>
+ #include <linux/prctl.h>
+@@ -438,6 +439,24 @@ long get_tagged_addr_ctrl(struct task_struct *task)
+ 	return test_tsk_thread_flag(task, TIF_TAGGED_ADDR) ? PR_TAGGED_ADDR_ENABLE : 0;
+ }
+ 
++/* PR_{SET,GET}_KW_JIT_THRESHOLD (asm/processor.h) */
++long kw_set_jit_threshold_ctrl(unsigned long threshold)
++{
++	if (threshold > 0x7fffffff && threshold != KW_JIT_SUPPRESS)
++		return -EINVAL;
++	current->thread.kw_jit_threshold = threshold;
++	return 0;
++}
++
++long kw_get_jit_threshold_ctrl(unsigned long uptr)
++{
++	u32 val = current->thread.kw_jit_threshold;
++
++	if (uptr)
++		return put_user(val, (u32 __user *)uptr);
++	return min_t(u32, val, 0x7fffffff);
++}
++
+ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ {
+ 	struct pt_regs *childregs = task_pt_regs(p);
+@@ -449,6 +468,7 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 		memset(childregs, 0, sizeof(*childregs));
+ 		p->thread.fn = args->fn;
+ 		p->thread.fn_arg = args->fn_arg;
++		p->thread.kw_jit_threshold = 0;
+ 	} else {
+ 		*childregs = *current_pt_regs();
+ 		childregs->user.x[0] = 0; /* child returns 0 */
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+index a888239..b9b46ef 100644
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -157,6 +157,8 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+ 		 * task switch, signal delivery or sigreturn need not clear it.
+ 		 */
+ 		kw_clear_reservation(cpu);
++		/* The task's JIT threshold (PR_SET_KW_JIT_THRESHOLD). */
++		kw_set_jit_threshold(cpu, current->thread.kw_jit_threshold);
+ 
+ 		/*
+ 		 * ptrace single-step: one instruction of the slice per kw_run().
+diff --git a/kernel/sys.c b/kernel/sys.c
+index 755bfa5..fc10563 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -2779,6 +2779,18 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
+ 			return -EINVAL;
+ 		error = GET_TAGGED_ADDR_CTRL();
+ 		break;
++#ifdef PR_SET_KW_JIT_THRESHOLD
++	case PR_SET_KW_JIT_THRESHOLD:
++		if (arg3 || arg4 || arg5)
++			return -EINVAL;
++		error = kw_set_jit_threshold_ctrl(arg2);
++		break;
++	case PR_GET_KW_JIT_THRESHOLD:
++		if (arg3 || arg4 || arg5)
++			return -EINVAL;
++		error = kw_get_jit_threshold_ctrl(arg2);
++		break;
++#endif
+ 	case PR_SET_IO_FLUSHER:
+ 		if (!capable(CAP_SYS_RESOURCE))
+ 			return -EPERM;
