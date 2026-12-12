@@ -1,0 +1,125 @@
+diff --git a/kernel/iokit.cpp b/kernel/iokit.cpp
+index fdfdd43..38ff1d0 100644
+--- a/kernel/iokit.cpp
++++ b/kernel/iokit.cpp
+@@ -32,6 +32,7 @@
+ 
+ namespace idroid::iokit {
+ uint32_t g_panel_scale = kNativePanelScale;
++bool g_panel_srgb = false;
+ namespace {
+ 
+ // Whether this process has met `key` before: for a diagnostic that says the same thing each
+@@ -451,6 +452,27 @@ void scale_panel_properties(Node& n) {
+   }
+ }
+ 
++// --panel-srgb: the firmware's statements that the panel is wide-color. A gamut named
++// "P3" in product or disp0 (artwork-display-gamut, MobileGestalt's ArtworkDisplayGamut)
++// becomes "sRGB", and a disp0 depth of 10 bits per component becomes 8. Values of any
++// other form are left alone.
++void srgb_panel_properties(Node& n) {
++  if (!g_panel_srgb || (n.name != "product" && n.name != "disp0")) return;
++  for (auto& [key, value] : n.props.dict) {
++    if (value.t != Value::kData) continue;
++    const std::string was = value.s;
++    if (key.find("gamut") != std::string::npos && (value.s == "P3" || value.s == std::string("P3", 3))) {
++      value.s = value.s.size() == 3 ? std::string("sRGB", 5) : "sRGB";
++    } else if (n.name == "disp0" && (key.find("bpc") != std::string::npos || key.find("bit-depth") != std::string::npos) &&
++               value.s.size() == 4 && data_u32(value, 0) == 10) {
++      set_data_u32(value, 0, 8);
++    } else {
++      continue;
++    }
++    ILOG(kLoad, "IOKit registry: %s/%s for an 8-bit sRGB panel", n.name.c_str(), key.c_str());
++  }
++}
++
+ int add_node(const Value& v, int parent) {
+   int idx = static_cast<int>(g_nodes.size());
+   g_nodes.emplace_back();
+@@ -464,6 +486,7 @@ int add_node(const Value& v, int parent) {
+   if (const Value* x = v.get("props")) n.props = *x;
+   n.parent = parent;
+   scale_panel_properties(n);
++  srgb_panel_properties(n);
+   g_nodes[idx] = std::move(n);
+   if (const Value* x = v.get("children"))
+     for (const auto& c : x->arr) {
+diff --git a/kernel/iokit.h b/kernel/iokit.h
+index 89e872a..002edd0 100644
+--- a/kernel/iokit.h
++++ b/kernel/iokit.h
+@@ -14,6 +14,9 @@ namespace idroid::iokit {
+ // framebuffer with the same 390 x 844 points (--panel-scale).
+ inline constexpr uint32_t kNativePanelScale = 3;
+ extern uint32_t g_panel_scale;
++// --panel-srgb: the panel says it is an 8-bit sRGB one, not wide-color (Display P3,
++// 10 bits per component), so the compositor keeps 8-bit sRGB buffers.
++extern bool g_panel_srgb;
+ 
+ // Answers an IOKit MIG request (ids 2800..2899) sent to the main port or to an IOKit
+ // object. Returns false if the routine is not one handled here.
+diff --git a/kernel/main.cpp b/kernel/main.cpp
+index 5531f7f..e695934 100644
+--- a/kernel/main.cpp
++++ b/kernel/main.cpp
+@@ -39,7 +39,7 @@ namespace {
+ void usage() {
+   fprintf(stderr,
+           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
+-          "[--panel-port N] [--panel-scale 1|2|3] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
++          "[--panel-port N] [--panel-scale 1|2|3] [--panel-srgb] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
+           "[--scratch DIR] [--battery-socket PATH] "
+           "/guest/program [args...]\n");
+   exit(2);
+@@ -118,8 +118,7 @@ int main(int argc, char** argv) {
+       const char* scale = argv[++i];
+       if (strlen(scale) != 1 || *scale < '1' || *scale > '3') usage();
+       iokit::g_panel_scale = static_cast<uint32_t>(*scale - '0');
+-      if (iokit::g_panel_scale != iokit::kNativePanelScale) path::set_mobilegestalt_variant(iokit::g_panel_scale);
+-    }
++    } else if (!strcmp(argv[i], "--panel-srgb")) iokit::g_panel_srgb = true;
+     else if (!strcmp(argv[i], "--battery-socket") && i + 1 < argc) battery_socket = argv[++i];
+     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
+       // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
+@@ -140,6 +139,8 @@ int main(int argc, char** argv) {
+     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
+     else usage();
+   }
++  if (iokit::g_panel_scale != iokit::kNativePanelScale || iokit::g_panel_srgb)
++    path::set_mobilegestalt_variant(iokit::g_panel_scale, iokit::g_panel_srgb);
+   if (!root || i >= argc) usage();
+   envs[nenv] = nullptr;
+   const char* program = argv[i];
+diff --git a/kernel/path.cpp b/kernel/path.cpp
+index 9daf398..4fb584d 100644
+--- a/kernel/path.cpp
++++ b/kernel/path.cpp
+@@ -84,8 +84,10 @@ bool redirect_gestalt_cache(char* out, size_t* olen) {
+ }
+ }  // namespace
+ 
+-void set_mobilegestalt_variant(unsigned panel_scale) {
+-  snprintf(g_gestalt_variant, sizeof g_gestalt_variant, "/com.apple.MobileGestalt.scale%u.plist", panel_scale);
++void set_mobilegestalt_variant(unsigned panel_scale, bool srgb) {
++  char scale[16] = "";
++  if (panel_scale != 3) snprintf(scale, sizeof scale, ".scale%u", panel_scale);
++  snprintf(g_gestalt_variant, sizeof g_gestalt_variant, "/com.apple.MobileGestalt%s%s.plist", scale, srgb ? ".srgb" : "");
+ }
+ const char* cwd() { return g_cwd; }
+ 
+diff --git a/kernel/path.h b/kernel/path.h
+index f5bc6f6..972951c 100644
+--- a/kernel/path.h
++++ b/kernel/path.h
+@@ -30,7 +30,8 @@ int chdir(const char* guest);
+ // on the result reports it.
+ // MobileGestalt's answer cache holds main-screen-scale and the sizes derived from it. A
+ // panel scale other than the one the Data was first booted at keeps its own copy beside it.
+-void set_mobilegestalt_variant(unsigned panel_scale);
++// --panel-srgb (an 8-bit sRGB panel) keeps another, at any scale.
++void set_mobilegestalt_variant(unsigned panel_scale, bool srgb = false);
+ 
+ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out = nullptr,
+             const char* base_guest = nullptr);
