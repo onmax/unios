@@ -1,0 +1,24 @@
+diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
+--- a/arch/wasm/include/asm/kw_emu.h
++++ b/arch/wasm/include/asm/kw_emu.h
+@@ -140,7 +140,7 @@
+  * Bytes the kernel must reserve for a struct kw_cpu (8-byte aligned): TLBs,
+  * the decoded-block cache and its op arena, JIT bookkeeping.
+  */
+-#define KW_CPU_SIZE (9 * 1024 * 1024)
++#define KW_CPU_SIZE (32 * 1024 * 1024)
+ 
+ /*
+  * Only the leading fields are public. The rest of the KW_CPU_SIZE bytes
+diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
+--- a/arch/wasm/kernel/smp.c
++++ b/arch/wasm/kernel/smp.c
+@@ -143,7 +143,7 @@
+ 	int n = min_t(int, wasm_cpu_count(), nr_cpu_ids), cpu;
+ 
+ 	for (cpu = 1; cpu < n; cpu++) {
+-		/* kwemu's state (KW_CPU_SIZE, 9 MiB) for each further CPU. */
++		/* kwemu's state (KW_CPU_SIZE, 32 MiB) for each further CPU. */
+ 		kw_cpus[cpu] = memblock_alloc_raw(KW_CPU_SIZE, SMP_CACHE_BYTES);
+ 		if (!kw_cpus[cpu]) {
+ 			pr_warn("smp: no memory for CPU%d's kwemu state\n", cpu);

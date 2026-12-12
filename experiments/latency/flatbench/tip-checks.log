@@ -1,0 +1,20 @@
+a64-v2-notail unit (wasm64+jit): 189 passed, 1 skipped, 0 failed; host: 72279 compiles, 72279 frees, 0 compile failures, 0 left installed, 21122 ms compiling 204798 KiB
+a64 unit (wasm64+jit): 189 passed, 1 skipped, 0 failed; host: 72284 compiles, 72284 frees, 0 compile failures, 0 left installed, 15726 ms compiling 201182 KiB
+a64-nosimd unit (wasm64+jit): 189 passed, 1 skipped, 0 failed; host: 72402 compiles, 72402 frees, 0 compile failures, 0 left installed, 14968 ms compiling 220952 KiB
+a64-nofma unit (wasm64+jit): 189 passed, 1 skipped, 0 failed; host: 72284 compiles, 72284 frees, 0 compile failures, 0 left installed, 17747 ms compiling 204171 KiB
+a64-v2 unit (wasm64+jit): 189 passed, 1 skipped, 0 failed; host: 72263 compiles, 72263 frees, 0 compile failures, 0 left installed, 19852 ms compiling 217643 KiB
+a64-chain unit (wasm64+jit): 189 passed, 1 skipped, 0 failed; host: 72264 compiles, 72264 frees, 0 compile failures, 0 left installed, 19105 ms compiling 213895 KiB
+3ac6facc6a767fe66c930bf1704021597ad144cda9d91bcf8151425105335067  /cache/out/kernel-tip.wasm
+frequency=1000000000
+sample_ticks=5144993153 sample_mono_ns=[391711521,391715007]
+sleep_counter_ns=60726168 sleep_monotonic_bounds_ns=[60720849,60734764]
+migrations=128 backwards=0
+frequency=1000000000
+sample_ticks=5416962908 sample_mono_ns=[663678491,663685795]
+sleep_counter_ns=60787874 sleep_monotonic_bounds_ns=[60779919,60795288]
+migrations=128 backwards=0
+restore_counter_ns=271969755 restore_monotonic_bounds_ns=[271963484,271974274]
+clock-exit=0
+JIT on: exit=0 fp16-test: 74/74 checks passed native-match=true
+JIT off: exit=0 fp16-test: 74/74 checks passed native-match=true
+fp16-exit=0

@@ -1,0 +1,109 @@
+--- a/kernel/main.cpp
++++ b/kernel/main.cpp
+@@ -16,6 +16,7 @@
+ #include "hostlink.h"
+ #include "commpage.h"
+ #include "loader.h"
++#include "jit_bias.h"
+ #include "log.h"
+ #include "path.h"
+ #include "signals.h"
+@@ -40,7 +41,7 @@
+   fprintf(stderr,
+           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
+           "[--panel-port N] [--panel-scale 1|2|3] [--panel-srgb] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
+-          "[--scratch DIR] [--battery-socket PATH] "
++          "[--scratch DIR] [--battery-socket PATH] [--jit-bias[=FG:BG]] "
+           "/guest/program [args...]\n");
+   exit(2);
+ }
+@@ -95,6 +96,7 @@
+     else if (!strcmp(argv[i], "-e") && i + 1 < argc && nenv < 62) envs[nenv++] = argv[++i];
+     else if (!strcmp(argv[i], "--guest-env") && i + 1 < argc && proc::g_nguest_env < 16)
+       proc::g_guest_env[proc::g_nguest_env++] = argv[++i];
++    else if (auto bias = jit_bias::parse(argv[i])) jit_bias::configured = bias;
+     else if (!strcmp(argv[i], "--probe-after") && i + 1 < argc) g_probe_after = static_cast<uint32_t>(atoi(argv[++i]));
+     else if (!strcmp(argv[i], "--poke") && i + 1 < argc) {
+       char* end;
+--- a/kernel/proc.cpp
++++ b/kernel/proc.cpp
+@@ -23,6 +23,7 @@
+ #include "commpage.h"
+ #include "darwin.h"
+ #include "ipc.h"
++#include "jit_bias.h"
+ #include "kevent.h"
+ #include "loader.h"
+ #include "log.h"
+@@ -270,6 +271,17 @@
+     log_program(base ? base + 1 : path_buf);
+   }
+ 
++  if (jit_bias::configured) {
++    constexpr int kPrSetKwJitThreshold = 0x574b4a54;
++    const auto threshold = jit_bias::threshold_for(path_buf, *jit_bias::configured);
++    // Reset neutral images too, in case this process inherited its parent's threshold.
++    if (prctl(kPrSetKwJitThreshold, static_cast<unsigned long>(threshold), 0UL, 0UL, 0UL) == 0) {
++      ILOG(kLoad, "jit bias %s: threshold %u", path_buf, threshold);
++    } else if (errno != EINVAL && errno != ENOSYS) {
++      logf("ikernel: cannot set JIT threshold for %s: errno %d", path_buf, errno);
++    }
++  }
++
+   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
+   iosurface::reset();
+   gpu::reset();
+--- /dev/null
++++ b/kernel/jit_bias.h
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++#include <charconv>
++#include <cstdint>
++#include <optional>
++#include <string_view>
++
++namespace idroid::jit_bias {
++
++struct Thresholds {
++  uint32_t foreground = 0;
++  uint32_t background = UINT32_MAX;
++};
++
++inline std::optional<Thresholds> configured;
++
++inline bool parse_threshold(std::string_view text, uint32_t& threshold) {
++  const auto end = text.data() + text.size();
++  const auto result = std::from_chars(text.data(), end, threshold);
++  return result.ec == std::errc{} && result.ptr == end;
++}
++
++inline std::optional<Thresholds> parse(std::string_view arg) {
++  if (arg == "--jit-bias") return Thresholds{};
++  constexpr std::string_view prefix = "--jit-bias=";
++  if (!arg.starts_with(prefix)) return std::nullopt;
++  arg.remove_prefix(prefix.size());
++  const auto colon = arg.find(':');
++  Thresholds thresholds;
++  if (colon == arg.npos ||
++      !parse_threshold(arg.substr(0, colon), thresholds.foreground) ||
++      !parse_threshold(arg.substr(colon + 1), thresholds.background)) return std::nullopt;
++  return thresholds;
++}
++
++inline uint32_t threshold_for(std::string_view path, Thresholds thresholds) {
++  if (path == "/usr/libexec/backboardd") return thresholds.foreground;
++  if (path == "/usr/libexec/idroid-installd" || path == "/usr/libexec/launchd") return 0;
++  if (path.find(".app/") != path.npos) {
++    if (path.starts_with("/Applications/") || path.starts_with("/System/Library/CoreServices/") ||
++        path.starts_with("/var/containers/Bundle/Application/") ||
++        path.starts_with("/private/var/containers/Bundle/Application/")) return thresholds.foreground;
++    return 0;
++  }
++  if (path.starts_with("/usr/libexec/") || path.starts_with("/System/Library/PrivateFrameworks/") ||
++      path.starts_with("/usr/sbin/")) return thresholds.background;
++  return 0;
++}
++
++}  // namespace idroid::jit_bias

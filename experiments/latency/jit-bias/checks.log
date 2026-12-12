@@ -1,0 +1,28 @@
+## test-jit-ctl stock (kernel-tip)
+{"name":"set refused","exitCode":2,"stdout":"","stderr":"jit-ctl: PR_SET_KW_JIT_THRESHOLD 2048: Invalid argument","ok":true}
+{"name":"get refused","exitCode":2,"stdout":"","stderr":"jit-ctl: PR_GET_KW_JIT_THRESHOLD: Invalid argument","ok":true}
+{"summary":"jit-ctl","mode":"stock","ok":true,"passed":2,"total":2}
+exit 0
+## test-jit-ctl patched (kernel-jitbias)
+{"name":"selftest","exitCode":0,"stdout":"jit-ctl selftest ok","stderr":"jit-ctl: threshold 2048: readback, fork and exec ok\njit-ctl: threshold 1: readback, fork and exec ok\njit-ctl: threshold 2147483647: readback, fork and exec ok\njit-ctl: threshold 4294967295: readback, fork and exec ok\njit-ctl: threshold 1048576: readback, fork and exec ok\njit-ctl: threshold 0: readback, fork and exec ok\njit-ctl: threshold 4294967295: readback, fork and exec ok\njit-ctl: threshold 4096: readback, fork and exec ok\njit-ctl: threshold 0: readback, fork and exec ok","ok":true}
+{"name":"command sees 2048","exitCode":0,"stdout":"2048","stderr":"jit-ctl: threshold 2048: readback, fork and exec ok","ok":true}
+{"name":"shell child sees suppress","exitCode":0,"stdout":"4294967295","stderr":"jit-ctl: threshold 4294967295: readback, fork and exec ok","ok":true}
+{"name":"other tasks keep 0","exitCode":0,"stdout":"0","stderr":"","ok":true}
+{"name":"bad value refused","exitCode":2,"stdout":"","stderr":"jit-ctl: PR_SET_KW_JIT_THRESHOLD 2147483648: Invalid argument","ok":true}
+{"summary":"jit-ctl","mode":"patched","ok":true,"passed":5,"total":5}
+exit 0
+## clock probe --snapshot
+frequency=1000000000
+sample_ticks=755232850 sample_mono_ns=[375936816,375939932]
+sleep_counter_ns=60535253 sleep_monotonic_bounds_ns=[60530464,60538439]
+migrations=128 backwards=0
+frequency=1000000000
+sample_ticks=1010803315 sample_mono_ns=[631507191,631510477]
+sleep_counter_ns=60222087 sleep_monotonic_bounds_ns=[60217028,60225263]
+migrations=128 backwards=0
+restore_counter_ns=255570465 restore_monotonic_bounds_ns=[255567259,255573661]
+exit 0
+## fp16
+JIT on: exit=0 fp16-test: 74/74 checks passed native-match=true
+JIT off: exit=0 fp16-test: 74/74 checks passed native-match=true
+exit 0

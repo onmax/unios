@@ -1,0 +1,81 @@
+diff --git a/src/a64/tier_tests.zig b/src/a64/tier_tests.zig
+index 98d5ed1..de87dfe 100644
+--- a/src/a64/tier_tests.zig
++++ b/src/a64/tier_tests.zig
+@@ -193,6 +193,23 @@ test "a64 tier: stores into code of pages that share a mark set" {
+     for (0..n) |k| try t.expectEqual(@as(u64, 40 + k), try go(&m, 0x100000 + k * 0x10000));
+ }
+ 
++test "a64 tier: a range flush drops tagged data mappings" {
++    var m = try Machine.init(t.allocator);
++    defer m.deinit();
++    const page: u64 = 0x30000;
++    const tagged = page | 0xb400_0000_0000_0000;
++    m.map(page, m.frame(), R | W | X);
++    try m.cpu.store(u32, tagged, 42);
++    try t.expectEqual(@as(u32, 42), try m.cpu.load(u32, tagged));
++    try t.expect(m.cpu.readFast(tagged, 4) != null);
++    try t.expect(m.cpu.writeFast(tagged, 4) != null);
++    m.cpu.flushRange(page, page + 4096);
++    try t.expect(m.cpu.readFast(tagged, 4) == null);
++    try t.expect(m.cpu.writeFast(tagged, 4) == null);
++    try t.expectEqual(@as(u32, 42), try m.cpu.load(u32, page));
++    try t.expectError(error.PageFault, m.cpu.fetch(tagged));
++}
++
+ test "a64 tier: write-TLB entries cached before a page gains code, aliases and colliding host pages" {
+     // Every write entry of a page must carry code_flag once the page holds
+     // decoded code, also entries filled before (through two writable aliases
+diff --git a/src/emu/kwemu.zig b/src/emu/kwemu.zig
+index 1e6a18f..4e06110 100644
+--- a/src/emu/kwemu.zig
++++ b/src/emu/kwemu.zig
+@@ -69,6 +69,13 @@ const invalid_tag = std.math.maxInt(u64);
+ /// Write-TLB tag flag: the page holds decoded code, so stores must take the
+ /// slow path (which invalidates the affected blocks). Never matches a vpn.
+ const code_flag: u64 = 1 << 63;
++/// Top-byte-ignore: arm64 Linux runs EL0 with TCR_EL1.TBI0, so bits 63..56
++/// of a data address are not translated (heap pointer tagging, HWASan).
++/// translate() walks the untagged address but fills the TLB under the
++/// tagged page number, so each tag gets its own entry and the fast paths
++/// (and the JIT's inline lookups) are unchanged; flushes match any tag.
++const tbi_mask: u64 = (1 << 56) - 1;
++const tbi_vpn_mask: u64 = tbi_mask >> page_shift;
+ 
+ /// Data TLB entry: host address = va +% add.
+ const Tlb = extern struct { tag: u64, add: u64 };
+@@ -444,8 +451,8 @@ pub const Cpu = extern struct {
+         while (true) : (vpn += 1) {
+             const i: usize = @intCast(vpn & (tlb_n - 1));
+             const d: usize = @intCast(vpn & (dtlb_n - 1));
+-            if (self.priv.tlb_r[d].tag == vpn) self.priv.tlb_r[d].tag = invalid_tag;
+-            if (self.priv.tlb_w[d].tag & ~code_flag == vpn) {
++            if (self.priv.tlb_r[d].tag & tbi_vpn_mask == vpn) self.priv.tlb_r[d].tag = invalid_tag;
++            if (self.priv.tlb_w[d].tag != invalid_tag and self.priv.tlb_w[d].tag & tbi_vpn_mask == vpn) {
+                 self.rmapUnlink(d);
+                 self.priv.tlb_w[d].tag = invalid_tag;
+             }
+@@ -503,7 +510,7 @@ pub const Cpu = extern struct {
+         for (x) |e| if (e.tag == vpn) return (vpn << page_shift) +% e.add;
+         const r = self.priv.tlb_r[@intCast(vpn & (dtlb_n - 1))];
+         if (r.tag == vpn) return (vpn << page_shift) +% r.add;
+-        if (va >> 48 != 0) return null;
++        if ((va & tbi_mask) >> 48 != 0) return null;
+         var table = self.pgd;
+         var level: u6 = 3;
+         while (true) : (level -= 1) {
+@@ -562,11 +569,12 @@ pub const Cpu = extern struct {
+         }
+         // User addresses are the whole 48 bits the four levels index (as
+         // arm64's TTBR0 with 48-bit VAs): no sign-extended upper half.
+-        if (va >> 48 != 0) return self.fault(va, access);
++        const wa = if (access == .exec) va else va & tbi_mask;
++        if (wa >> 48 != 0) return self.fault(va, access);
+         var table = self.pgd;
+         var level: u6 = 3;
+         const pte: u64 = while (true) : (level -= 1) {
+-            const idx = (va >> (page_shift + 9 * @as(u6, level))) & 511;
++            const idx = (wa >> (page_shift + 9 * @as(u6, level))) & 511;
+             const e = hostLoad(u64, self.phys_base +% table +% idx * 8);
+             if (e & pte_v == 0) return self.fault(va, access);
+             if (e & (pte_r | pte_w | pte_x) != 0) {
