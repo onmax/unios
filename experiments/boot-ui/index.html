@@ -11,6 +11,9 @@
   .screen { display: grid; place-items: center; min-height: 12rem; background: black; }
   canvas { display: block; max-width: 100%; max-height: max(45dvh, calc(100dvh - 12rem)); width: auto; height: auto; touch-action: none; }
   canvas[data-power="off"] { opacity: 0; }
+  .touch-surface { position: relative; max-width: 100%; }
+  .touch-overlay { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+  .touch-ripple { position: absolute; width: 22px; height: 22px; box-sizing: border-box; border-radius: 50%; border: 1px solid #fffc; background: #fff2; box-shadow: 0 0 0 1px #0005; translate: -50% -50%; }
   nav { display: flex; flex-wrap: wrap; gap: .6rem; margin: 1rem 0; }
   button { font: inherit; padding: .5rem 1rem; }
   pre { font-size: .82rem; max-height: 14rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -18,7 +21,10 @@
 <main>
 <h1>UniOS</h1>
 <p id="status" role="status">Starting Linux...</p>
-<div class="screen"><canvas width="1" height="1" aria-label="iOS touch screen"></canvas></div>
+<div class="screen"><div class="touch-surface">
+  <canvas width="1" height="1" aria-label="iOS touch screen"></canvas>
+  <div class="touch-overlay" aria-hidden="true"></div>
+</div></div>
 <nav aria-label="Panel controls">
   <button id="home" disabled>Home</button>
   <button id="save" disabled>Save frame as PNG</button>

@@ -15,6 +15,14 @@ By default setup reads `~/Downloads/UniOS/iPhone14,7_24B156/browser-f0847dce`. S
 
 Leave setup running until it prints `Installed disk ready`. Chrome runs headless while iOS registers apps and builds icons. Setup checks the guest startup notification and two Home frames with the same SpringBoard and backboardd processes. It then remounts the firmware volume read-only, flushes it to browser storage, closes Chrome and packs the private disk. An interrupted attempt can be retried with the same command. Running setup again validates and reuses an existing installation.
 
+To prepare a private, reusable Chrome session, start the asset server with `UNIOS_SETUP=1` and run the initializer directly with the default Home and light-mode Settings layout. Use a panel URL containing `warmSetup=1`.
+
+```sh
+node experiments/boot-ui/initialize-home.mjs "$WARM_PANEL_URL" "$NEW_CHROME_PROFILE"
+```
+
+The initializer visits Settings → General → Back → Home, flushes the disk and checkpoints the running guest at 1×. Reopen that profile at the same origin with the same runtime and panel options. The checkpoint uses the writable disk overlay in the profile.
+
 [Open prepared iOS](open-prepared.command) starts the interactive window. On a new installation it completes setup first. Opening it while setup is running waits for the same disk. The default local port is 18371. If another installation uses it, choose an unused port with `UNIOS_PREPARED_PORT` and keep that value for future launches. Chrome stores subsequent writes in the profile for that origin.
 
 On the M2 Pro, setup took 7 min 52 s after the firmware was available. A new Chrome profile booted from the resulting disk and showed Home in 1 min 42 s. Touch input opened Settings at 2 min 7 s and General at 2 min 21 s from navigation. Both runs started new guest processes. [Initialization log](../../evidence/launchd/first-boot/local-setup.log) · [Interactive replay](../../evidence/launchd/first-boot/local-setup-replay.ndjson)
@@ -58,6 +66,10 @@ The private `sdk-quarter` directory also passed the Settings and General test wi
 The device number above belongs to this Mac's original installation. After a restart it changed from 16777232 to 16777231. Keeping the original value selects the existing 80,036-block IndexedDB overlay. The server still checks the image inode, size and modification time when deriving its ID. For a new installation, record the original device number reported by `node -e 'console.log(require("node:fs").statSync(process.argv[1]).dev)' "$ROOT_EXT4"`. Use the same value on future starts. [Installed disk fingerprints](../../evidence/launchd/settings-timing/config.txt)
 
 With the patched iDroid executable, append `?sharedPanel=1` to read the full-resolution framebuffer through Unkernel shared memory. Touch, Home and power use the panel connection. The standard TCP panel remains available when the shared channel cannot open. [Transport measurements](../launchd/kwemu-scanout/README.md)
+
+With the matching iDroid patches, `panelSrgb=1` selects 8-bit sRGB. Use `hidWatchdog=1` only with an ikernel that handles `IDWK`. The hosted panel enables it when `runtime.json` declares `hidWake: true`. It sends one wake if a trusted release produces no frame in 1,500 ms. Set `hidWatchdogMs` to change the delay or `hidWatchdog=0` to disable it.
+
+`disableAsyncCa=1` sets `CA_DISABLE_ASYNCHRONOUS=1` in the guest to avoid the QuartzCore `push_surface` assertion on return to Home. `warmSetup=1` enables it by default. `jitBias=1` passes `--jit-bias` to an ikernel with the JIT bias patch: foreground apps and backboardd keep the stock adaptive threshold (`0`), and background daemons get `4294967295`, which suppresses new compiles. A foreground threshold of 2,048 was tested and rejected because it thrashed the 9 MiB `kw_cpu` buffer. [JIT bias results](../latency/jit-bias/RESULTS.md) Use `jitBias=FG:BG` to set both thresholds in decimal. Suspend pins the sRGB, Core Animation, and JIT options, so reopen with the same settings.
 
 ## Controlled panel test
 

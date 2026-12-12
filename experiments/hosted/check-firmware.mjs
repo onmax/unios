@@ -1,10 +1,17 @@
 import { mkdir, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
 import { chromium } from 'playwright-core';
 import { observePanel } from '../latency/observe.mjs';
 
-const [url, profile, directory, proof] = process.argv.slice(2);
-if (!proof) throw new Error('Usage: node check-firmware.mjs HTTPS_URL NEW_PROFILE DISK_FOLDER PRIVATE_REFERENCE_DIR');
+const { values, positionals } = parseArgs({ options: { 'gate-ms': { type: 'string' } }, allowPositionals: true });
+const [url, profile, directory, proof] = positionals;
+if (positionals.length !== 4) {
+  throw new Error('Usage: node check-firmware.mjs HTTPS_URL NEW_PROFILE DISK_FOLDER PRIVATE_REFERENCE_DIR [--gate-ms MS]');
+}
+const threshold = values['gate-ms'] ?? process.env.GATE_MS;
+const gateMs = threshold === undefined ? undefined : Number(threshold);
+if (gateMs !== undefined && (!Number.isFinite(gateMs) || gateMs <= 0)) throw new Error('Expected a positive gate threshold');
 const target = new URL(url);
 if (target.protocol !== 'https:' || !['unios.test','localhost','127.0.0.1'].includes(target.hostname)) {
   throw new Error('Use an isolated loopback HTTPS test origin.');
@@ -43,20 +50,29 @@ try {
   async function tap(x,y,destination) {
     await page.locator('canvas').scrollIntoViewIfNeeded();
     const rect = await page.locator('canvas').boundingBox();
-    await page.evaluate(()=>{const p=window.latencyProbe;p.frames=[];p.input=[];p.recording=true;});
+    const source = await page.evaluate(()=>{
+      const p=window.latencyProbe;p.frames=[];p.input=[];p.recording=true;
+      return p.last.screen;
+    });
     await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:rect.x+x*rect.width,y:rect.y+y*rect.height,force:1,radiusX:2,radiusY:2}]});
     await page.waitForTimeout(120);
     await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
     await page.waitForFunction(dest=>window.latencyProbe.last?.screen===dest,destination,{timeout:60000});
     await page.waitForTimeout(250);
-    const result = await page.evaluate(dest=>{
+    const result = await page.evaluate(({source,destination})=>{
       const p=window.latencyProbe, down=p.input.find(e=>e.type==='pointerdown'), up=p.input.find(e=>e.type==='pointerup');
+      p.recording=false;
       if(!down?.trusted || !up?.trusted) throw new Error('Missing trusted touch pair');
-      const frame=p.frames.find(f=>f.screen===dest && f.at>=up.at);
-      if (!frame || p.last.screen!==dest) throw new Error('Destination did not stay visible');
-      return {ms:frame.at-down.at,releaseToFrameMs:frame.at-up.at,frames:p.frames.length};
-    },destination);
+      const frame=p.frames.find(f=>f.screen===destination && f.at>=up.at);
+      if (!frame || p.last.screen!==destination) throw new Error('Destination did not stay visible');
+      const first=p.frames.find(f=>f.screen!==source && f.at>=up.at);
+      return {ms:frame.at-down.at,releaseToFrameMs:frame.at-up.at,firstResponseMs:first.at-up.at,frames:p.frames.length};
+    },{source,destination});
     record('tap',{destination,...result});
+    if (gateMs !== undefined && result.ms > gateMs) {
+      record('gate-failed',{destination,gateMs,ms:result.ms});
+      process.exitCode = 1;
+    }
   }
   await tap(.616,.695,'settings');
   await page.selectOption('#speed','1');

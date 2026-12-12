@@ -1,6 +1,7 @@
 import { sampleFrame } from './home-frame.mjs';
 import { mkdir } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { parseArgs } from 'node:util';
 
 const SAMPLE_MS = 5000;
 const FINISH_MS = 150_000;
@@ -64,14 +65,20 @@ async function waitForHome(page, url, bootMs) {
 }
 
 async function main() {
-  const [panelURL, profile, ...extra] = process.argv.slice(2);
-  if (!panelURL || !profile || extra.length) {
-    throw new Error('Usage: node initialize-home.mjs PANEL_URL NEW_CHROME_PROFILE');
+  const { values, positionals } = parseArgs({ options: { 'warm-apps': { type: 'boolean' } }, allowPositionals: true });
+  const [panelURL, profile] = positionals;
+  if (positionals.length !== 2) {
+    throw new Error('Usage: node initialize-home.mjs PANEL_URL NEW_CHROME_PROFILE [--warm-apps]');
   }
   const url = new URL(panelURL);
   if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Expected an HTTP(S) panel URL');
   url.searchParams.set('diagnostics', 'quiet');
   url.searchParams.set('setup', '1');
+  const warm = values['warm-apps'] || url.searchParams.get('warmSetup') === '1';
+  if (warm) {
+    url.searchParams.set('suspend', '1');
+    url.searchParams.set('adaptiveClock', '1');
+  }
   const bootMs = Number(process.env.UNIOS_BOOT_MINUTES ?? 15) * 60_000;
   if (!Number.isSafeInteger(bootMs) || bootMs <= 0 || bootMs > 2_147_483_647) {
     throw new Error('Expected a positive boot deadline in minutes (UNIOS_BOOT_MINUTES)');
@@ -86,14 +93,21 @@ async function main() {
   try {
     const page = browser.pages()[0] ?? await browser.newPage();
     await waitForHome(page, url, bootMs);
-    console.log('iOS Home verified. Saving initialized disk.');
-    const saved = await bounded(() => page.evaluate(async () => (await import('/boot.mjs')).finishInitialization()),
-      FINISH_MS, 'Timed out flushing initialized disk');
-    if (saved !== true) throw new Error('Initialized disk flush did not complete');
+    if (warm) {
+      console.log('iOS Home verified. Warming Settings and General.');
+      await page.evaluate(async scale => (await import('/boot.mjs')).prepareWarmSession(scale),
+        Number(url.searchParams.get('panelScale') ?? 3));
+      await page.getByRole('button', { name: 'Resume', exact: true }).waitFor({ timeout: FINISH_MS });
+    } else {
+      console.log('iOS Home verified. Saving initialized disk.');
+      const saved = await bounded(() => page.evaluate(async () => (await import('/boot.mjs')).finishInitialization()),
+        FINISH_MS, 'Timed out flushing initialized disk');
+      if (saved !== true) throw new Error('Initialized disk flush did not complete');
+    }
   } finally {
     await browser.close();
   }
-  console.log('Initialized disk saved and browser closed.');
+  console.log(warm ? 'Warm Home checkpoint saved and browser closed.' : 'Initialized disk saved and browser closed.');
 }
 
 try {

@@ -156,7 +156,7 @@ async function runDisk(operation) {
   const probe = await fetch(disk.url, { headers: { Range: 'bytes=0-511' } });
   if (probe.status !== 206 || (await probe.arrayBuffer()).byteLength !== 512)
     throw new Error('The disk reader did not return the first sector. Reload to retry.');
-  const { boot, inspectBoot, syncDisk, setGuestSpeed } = await import('./boot.mjs');
+  const { boot, inspectBoot, syncDisk, setGuestSpeed, prepareWarmSession } = await import('./boot.mjs');
   const settings = loadSettings();
   const options = new URLSearchParams(location.search);
   for (const [k, v] of Object.entries({ ...settings, suspend: '1', sharedPanel: '1', adaptiveClock: '1', diagnostics: 'quiet' }))
@@ -164,6 +164,8 @@ async function runDisk(operation) {
   const memoryMiB = Number(options.get('memory'));
   if (!settingChoices.memory.includes(options.get('memory'))) throw new Error('memory must be 1536 or 2560');
   showSettings(options);
+  const warm = options.get('warmSetup') === '1';
+  const scale = Number(options.get('panelScale'));
 
   running = true;
   window.unios = { syncDisk };
@@ -194,14 +196,26 @@ async function runDisk(operation) {
   let ended = false;
   async function checkReady() {
     if (ended) return;
-    if (canvas.dataset.resumedSession && storageValue(localStorage, receipt)) {
+    const { resumedSession, warmSession } = canvas.dataset;
+    if (resumedSession && (warm || storageValue(localStorage, receipt))) {
       stopBootClock('Resumed in ' + clock((performance.now() - bootStarted) / 1000));
       progress('Resumed your saved session.');
+      if (warmSession) for (const b of speed.querySelectorAll('button')) b.setAttribute('aria-pressed', String(b.value === '1'));
       return;
     }
     try {
-      if (sampleFrame(Number(options.get('panelScale'))).home && /^private\/var\/idroid\/home-ready\r?\n1\r?$/m.test((await inspectBoot()).stdout)) {
+      if (sampleFrame(scale).home && /^private\/var\/idroid\/home-ready\r?\n1\r?$/m.test((await inspectBoot()).stdout)) {
         stopBootClock('Home in ' + clock((performance.now() - bootStarted) / 1000));
+        if (warm) {
+          progress('Preparing Settings and General. Keep this tab open.');
+          try {
+            await prepareWarmSession(scale);
+            setStorageValue(localStorage, receipt, '1');
+          } catch (error) {
+            progress('Warm setup failed: ' + error.message);
+          }
+          return;
+        }
         if (await syncDisk()) {
           setStorageValue(localStorage, receipt, '1');
           progress('Ready. Tap an icon and give it a few seconds.');

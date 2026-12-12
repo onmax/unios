@@ -148,6 +148,11 @@ h1, h2, p { margin: 0; }
 }
 canvas { display: block; width: 100%; height: 100%; touch-action: none; }
 canvas[data-power="off"] { opacity: 0; }
+.touch-overlay { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.touch-ripple {
+  position: absolute; width: 22px; height: 22px; border-radius: 50%; translate: -50% -50%;
+  border: 1px solid #fffc; background: #fff2; box-shadow: 0 0 0 1px #0005;
+}
 .cover {
   position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
   gap: 10px; padding: 28px; text-align: center; color: #fff; background: #050b12;

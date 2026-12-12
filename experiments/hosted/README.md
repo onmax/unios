@@ -10,6 +10,8 @@ Use desktop Chromium with WebAssembly threads, service workers and cross-origin 
 2. Leave the tab open through the first boot. The page checks the SpringBoard startup notification and the live Home icon grid before it flushes the guest disk and records readiness. Guest writes go to a private overlay in this browser profile.
 3. **Save disk** flushes guest writes. **Suspend** also saves guest RAM so the next opening can resume the same session. **Erase** deletes the overlay and saved session. Changing CPUs, memory or resolution saves the disk and restarts iOS.
 
+On the default iPhone14,7 / 24B156 Home and light-mode Settings layout, open the page with `?warmSetup=1` to prepare a warm checkpoint. This disables asynchronous Core Animation layers by default to avoid the QuartzCore assertion on return to Home. After Home is ready, UniOS opens Settings, visits General, goes back and returns to Home. Wait for **Resume** before leaving. The saved session retains Settings and reopens at full guest speed from the same origin and browser profile. Reopen with the same boot options.
+
 **Use your own** opens the earlier picker for a prepared chunk directory or an ext4 disk. Direct folder mounting avoids a second multi-gigabyte copy. Chrome can ask for the folder again after a restart. Use a real-file directory. On macOS, if a local prepared directory refers to base chunks with symlinks, make a private materialized copy before selecting it.
 
 ## Publish the disk
@@ -35,6 +37,15 @@ pnpm check:hosted
 ```
 
 The static output is `.build/site/`. The Worker configuration uses the custom domain `unios.run` with public preview URLs disabled. To publish, the owner must activate the domain's Cloudflare zone, authenticate Wrangler for that account, and run `pnpm deploy:hosted`. `_headers` sets COOP and COEP for the page and worker scripts. Use the same HTTPS origin on subsequent visits. [Cloudflare custom domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) · [Static asset headers](https://developers.cloudflare.com/workers/static-assets/headers/)
+
+For a private latency trial, set `UNIOS_IKERNEL` to a candidate `ikernel` and `UNIOS_KERNEL` to a candidate `kernel.wasm`. Either can be raw or gzip, and either can be left unset to keep the release file. [build-ikernel.sh](../latency/kernel-build/build-ikernel.sh) and [build-jitbias.sh](../latency/kernel-build/build-jitbias.sh) produce them.
+
+```sh
+UNIOS_KERNEL="$CACHE/out/kernel-jitbias.wasm" UNIOS_IKERNEL="$CACHE/out/ikernel-r3" \
+  pnpm build:hosted "$UNIOS_RUNTIME"
+```
+
+The candidate goes to `.build/latency-site/`, without the source package or `hosted-assets.json`, so `pnpm check:hosted` and `deploy:hosted` never see it. Serve it on loopback with the headers in `_headers`. Both files are hashed into `buildId`, so a saved session from another runtime is not resumed. `runtime.json` sets `hidWake: true` when `UNIOS_IKERNEL` is set, because the stock ikernel disconnects on an `IDWK` packet. `UNIOS_HID_WAKE=0` turns it off for an ikernel built without hid-wake.patch. The stock build emits `hidWake: false`. [M2 Pro acceptance runbook](../latency/ACCEPTANCE.md)
 
 ## Deploy the tested build
 
@@ -64,6 +75,20 @@ To reproduce the release check, serve the bundle over isolated loopback HTTPS an
 ```sh
 node experiments/hosted/check-firmware.mjs "$HTTPS_URL" "$NEW_PROFILE" "$PREPARED_DIRECTORY" "$REFERENCE_DIRECTORY"
 ```
+
+Add `--gate-ms 3000` or set `GATE_MS=3000` to fail this cold-boot check when a tap takes longer than the given limit from pointer-down to its destination. Each tap also prints `firstResponseMs` from pointer-up to the first frame classified outside the source screen.
+
+### M2 Pro navigation gate
+
+On the M2 Pro, serve the candidate runtime on a private loopback origin. Use `?warmSetup=1&disableAsyncCa=1&jitBias=1&panelSrgb=1` with the patched iDroid and Linux/kwemu runtime. With the prepared 24B156 disk, wait for the warm checkpoint and resume it. Open Settings → General, click **Suspend**, wait for **Resume** and close the dedicated Chrome profile. Use the same URL, runtime and panel options for the benchmark. The reference directory must contain private native framebuffer exports named `settings.png` and `general.png`.
+
+```sh
+TEST_CERT_SPKI="$CERT_PIN" CHROMIUM="$CHROME" \
+  node experiments/latency/tapbench.mjs "$PANEL_URL" "$CLOSED_GENERAL_PROFILE" "$REFERENCE_DIRECTORY" \
+  --disk-folder "$PREPARED_DIRECTORY" --max-ms 3000
+```
+
+Omit `--disk-folder` for the local boot panel or a hosted profile with a private browser copy of the disk. The runner clones the closed profile's storage, verifies that General was restored and that the guest confirms a 1× clock, then interleaves ten Back and ten General taps in the same VM. It prints first-response and destination times from pointer-down and pointer-up. A destination counts from the first frame that remains matched for 250 ms. A response that starts before release has a negative pointer-up time. The gate requires every tap to reach its destination within 3,000 ms of pointer-down and zero misses.
 
 Two copies of the same saved General session tested main-thread scheduling. With the normal six-CPU mask, four actions took 3.84–5.45 s. Fixing the Preferences main thread to its current vCPU made Back take 7.01 s and General missed its 35 s deadline. Across the four completed control taps, all vCPUs together spent 112–554 ms compiling new modules. The largest measured per-frame copy plus acknowledgement was 1.22 ms. Those figures cover instrumented windows, including samples taken before and after each tap. They do not assign the other seconds to any one guest component. [CPU and scanout samples](../../evidence/hosted/vcpu-placement.ndjson)
 
