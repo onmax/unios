@@ -117,3 +117,21 @@ If scale 2 fails the layout gate, rerun it with `artwork-scale-factor` and `disp
 - Launch snapshots and other caches written at scale 3 remain in Data. Whether FrontBoard reuses or regenerates them at scale 2 is unverified.
 - `artwork-device-subtype` stays 2532. Apple uses it to choose device-class resources, and whether any framework divides it by the new scale is unverified.
 - The MobileGestalt cache name and its SystemGroup location come from earlier iOS releases. The redirect matches the file name under any `containers/Shared/SystemGroup` directory. This is unverified on 24B156.
+
+## 8-bit sRGB panel (`--panel-srgb`)
+
+[display-srgb.patch](display-srgb.patch) adds an opt-in `--panel-srgb` flag to ikernel. It applies after the hosted stack (display-scale.patch included) and after [../hid/hid-wake.patch](../hid/hid-wake.patch), and it also applies cleanly without hid-wake.patch. Its goal is that the panel no longer advertises wide color, so QuartzCore and backboardd keep 8-bit sRGB buffers instead of 10-bit or extended-range ones. With `--panel-srgb`, ikernel changes the registry as it loads it:
+
+| Source | Native | `--panel-srgb` |
+|---|---|---|
+| Any `product` or `disp0` data property whose key contains `gamut` (`artwork-display-gamut`, MobileGestalt's `ArtworkDisplayGamut`) | `P3` (with or without NUL) | `sRGB` (same form) |
+| Any `disp0` u32 property whose key contains `bpc` or `bit-depth` | 10 | 8 |
+| MobileGestalt answer cache | `com.apple.MobileGestalt.plist` or `….scaleN.plist` | `….srgb.plist` or `….scaleN.srgb.plist` |
+
+Values of any other form stay native. `--log load` prints `IOKit registry: <node>/<key> for an 8-bit sRGB panel` for each changed property. Without the flag, nothing changes, and the `--panel-scale` cache names are as before. The new cache name keeps answers written for a P3 panel out of sRGB boots.
+
+The key names come from public device-tree dumps of other iPhones, not from this firmware. Slimbook has no iPhone14,7 DeviceTree. The first real-firmware boot must show which `IOKit registry: … 8-bit sRGB` lines appear. If none appear, the flag has no effect on that firmware, and the property QuartzCore reads must be found from the DeviceTree, for example with `fwprep registry` and `test/registry-probe.c`.
+
+[test/check-srgb.sh](test/check-srgb.sh) `IDROID_SRC` copies `srgb_panel_properties`, the `Value` and `Node` types and `set_mobilegestalt_variant` out of the tree before and after the patch, then builds [test/srgb-props.cpp](test/srgb-props.cpp) on the host. The tree without the patch fails because the function is missing. The patched tree passes 14 checks: the default leaves `product` and `disp0` unchanged, each override applies, values other than P3 or 10 and other nodes stay untouched, and the four cache names come out right. The patched ikernel lists `[--panel-srgb]` in its usage under Unkernel (see [../hid/README.md](../hid/README.md#build-and-boot-on-slimbook)).
+
+Acceptance on real firmware: boot with `--panel-srgb` and `--log load`, and check that at least one registry line appears. Check that the scanout IOSurfaces backboardd swaps report pixel format `BGRA` (`0x42475241`) rather than a 10-bit format (`w30r`, `l10r`). Then run the latency gate above against the same arm without the flag.
