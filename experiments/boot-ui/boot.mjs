@@ -1,4 +1,4 @@
-import { createKernel, encodeSnapshot, decodeSnapshot } from '/sdk/web.mjs';
+import { createKernel, loadKernelModule, encodeSnapshot, decodeSnapshot } from '/sdk/web.mjs';
 import { readPanel, touch, home, installWheelInput } from './panel.mjs';
 import { installKeyboardInput } from './keyboard.mjs';
 
@@ -326,6 +326,9 @@ export async function boot(hostedConfig, options = new URLSearchParams(location.
   }
   const config = hostedConfig ?? await (await fetch('/config')).json();
   if (options.has('setup') && !config.initializing) throw new Error('Setup requires its own asset server');
+  // Reading a saved session leaves the network and most compile threads free.
+  const kernel = loadKernelModule(location.origin + '/kernel.wasm', { smp: cpus > 1 });
+  kernel.catch(() => {});
   const response = await fetch('/ikernel');
   if (!response.ok) throw new Error('Cannot load ikernel: ' + response.status);
   const bytes = new Uint8Array(await response.arrayBuffer());
@@ -355,7 +358,8 @@ export async function boot(hostedConfig, options = new URLSearchParams(location.
     const configuration = {
       restore: saved?.snapshot, transferRestore: true,
       shm: options.has('sharedPanel'),
-      kernel: location.origin + '/kernel.wasm', initrd: location.origin + '/base.cpio',
+      // A restored guest already has its initramfs in memory.
+      initrd: saved ? undefined : location.origin + '/base.cpio',
       cmdline: 'console=hvc0 rdinit=/init kw.user=root selinux_permissive',
       profile: options.has('sampleCpu') ? { hz: 49, insns: 0 } : undefined,
       worker: true, cpus, memoryMiB: config.memoryMiB, memoryFallbackMiB: [], zram: true, jit: true,
@@ -363,7 +367,7 @@ export async function boot(hostedConfig, options = new URLSearchParams(location.
       disks: [{ kind: 'http', url: config.diskURL ?? location.origin + '/root.ext4', persist: diskName, prefetch: false }],
     };
     let vm;
-    try { vm = await (config.createKernel ?? createKernel)(configuration); }
+    try { vm = await (config.createKernel ?? createKernel)({ ...configuration, kernel: await kernel }); }
     catch (error) {
       if (saved) return discardAndReload(store, 'Resume failed: ' + error.message + '. Reload to retry.');
       throw error;

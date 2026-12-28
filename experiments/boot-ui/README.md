@@ -111,6 +111,12 @@ node experiments/boot-ui/test/suspend-codec.mjs
 WORKERS=1,4,8,12 node experiments/boot-ui/test/suspend-codec.mjs "$PROFILE/Default/File System/000/t/00/00000001" "$SDK_DIST"
 ```
 
+The boot order test needs no guest either. It checks that the Linux kernel downloads while the saved session is read, and that resuming does not download the initramfs.
+
+```sh
+node experiments/boot-ui/test/boot-order.mjs
+```
+
 The figures below were recorded with version 1 checkpoints.
 
 With 1536 MiB and the quarter-speed SDK, cold boot took 405 wall seconds to confirm the full-size Home screen. Saving took 23.8 s. The compressed checkpoint was 371,637,393 bytes. Two independent profile copies reopened Home in 8.18 s and 5.69 s with the same SpringBoard and backboardd PIDs. The first Settings tap showed no app during the four-minute observation. In the second copy, a Home press followed by a Settings tap reached device dyld, then RunningBoard terminated Preferences during scene creation. Those checkpoints used the SDK default of dropping clean file-cache pages. The panel now retains them on suspend. [Cold boot and save](../../evidence/launchd/kwemu-fp16/quarter-save.ndjson) · [First restore](../../evidence/launchd/kwemu-fp16/quarter-live.ndjson) · [Second restore](../../evidence/launchd/kwemu-fp16/quarter-wake.ndjson) · [Cache-retaining storage test](../../evidence/launchd/kwemu-fp16/suspend-browser-cache.json)
