@@ -1,8 +1,16 @@
 import { diskResponse, isolationHeaders } from './disk-range.mjs';
-import { base, diskPath } from './disk-storage.mjs';
+import { base, diskPath, hostedCachePrefix, savedMount } from './disk-storage.mjs';
+import { startStream, streamMessage } from './disk-stream.mjs';
 
 self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
+
+self.addEventListener('message', event => {
+  if (event.data?.type !== streamMessage) return;
+  event.waitUntil(savedMount('id').then(id => caches.open(hostedCachePrefix + id))
+    .then(cache => startStream(cache, event.data.url))
+    .catch(error => console.warn('Disk stream failed', error)));
+});
 
 self.addEventListener('fetch', event => {
   const { request } = event;

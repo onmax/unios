@@ -364,7 +364,8 @@ export async function boot(hostedConfig, options = new URLSearchParams(location.
       profile: options.has('sampleCpu') ? { hz: 49, insns: 0 } : undefined,
       worker: true, cpus, memoryMiB: config.memoryMiB, memoryFallbackMiB: [], zram: true, jit: true,
       mounts: { '/tools': { ikernel: bytes } },
-      disks: [{ kind: 'http', url: config.diskURL ?? location.origin + '/root.ext4', persist: diskName, prefetch: false }],
+      disks: [{ kind: 'http', url: config.diskURL ?? location.origin + '/root.ext4', persist: diskName, prefetch: false,
+        chunkSize: published ? config.sessionReadBytes : undefined }],
     };
     let vm;
     try { vm = await (config.createKernel ?? createKernel)(configuration); }

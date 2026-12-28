@@ -1,4 +1,5 @@
 import { ZSTDDecoder } from './disk-zstd.mjs';
+import { isStreamEntry, readStream, restoreStream, streaming, unitBytes } from './disk-stream.mjs';
 
 export const base = new URL('./', import.meta.url);
 export const diskPath = new URL('root.ext4', base);
@@ -321,8 +322,9 @@ async function remoteChunks(mount) {
     const label = request.url.startsWith(chunkPrefix) ? request.url.slice(chunkPrefix.length) : '';
     const number = /^[0-9a-f]{8}$/.test(label) ? Number.parseInt(label, 16) : -1;
     if (current.has(number)) stored.add(number);
-    else if (request.url !== indexKey) await cache.delete(request);
+    else if (request.url !== indexKey && !isStreamEntry(request.url)) await cache.delete(request);
   }
+  await restoreStream(cache);
   const reads = new Set();
   globalThis.hostedDiskReads = reads;
   download ??= { channel: new BroadcastChannel(downloadChannel) };
@@ -379,7 +381,9 @@ export async function openDisk(mount) {
     const offset = position % chunkBytes;
     const length = Math.min(end - position, chunkBytes - offset);
     if (!chunks.has(index)) return hole.subarray(offset, offset + length);
-    const pending = pages.get(index) ?? chunks.load(index, readAheadEnabled);
+    const streamed = await readStream(position, end);
+    if (streamed) return streamed;
+    const pending = pages.get(index) ?? chunks.load(index, readAheadEnabled && !streaming());
     pages.delete(index);
     pages.set(index, pending);
     if (pages.size > 32) pages.delete(pages.keys().next().value);
@@ -390,7 +394,10 @@ export async function openDisk(mount) {
       throw error;
     }
   }
+  const units = new Set();
+  globalThis.hostedUnitReads = units;
   return async (start, end, readAheadEnabled = true) => {
+    for (let unit = Math.floor(start / unitBytes); unit * unitBytes < end; unit++) units.add(unit);
     let position = start;
     let first = await part(position, end, readAheadEnabled);
     return new ReadableStream({

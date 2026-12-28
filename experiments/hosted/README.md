@@ -46,6 +46,16 @@ pnpm build:hosted "$UNIOS_RUNTIME"
 
 `pack:session` boots the site in a new headless Chrome profile, waits a minute at Home, makes Linux drop the file pages that apps have mapped, suspends it and writes 64 MiB objects to `.build/disk/`, recompressed with Zstandard level 19. It records the session in `.build/disk/session.json`. The next hosted build adds it to `runtime.json` when its build and disk match, and warns when they do not. `prune:disk` keeps the deployed session and the last packed one. Every visitor resumes the same saved processes, so capture it from a new profile only.
 
+A session captured this way is small, but iOS then reads its own code back from the disk before it can open an app. An experimental stream sends those blocks as one file, in the order iOS asked for them. Record the order on the built site and pack it, then build again. X and Y are the position of an app icon as fractions of the screen. Look at the picture saved beside the JSON: the list is complete only if the app is open there.
+
+```sh
+pnpm trace:stream http://127.0.0.1:8787/ order.json 0.615 0.698
+pnpm pack:stream order.json
+pnpm build:hosted "$UNIOS_RUNTIME"
+```
+
+`order.json` holds block numbers only. The packed stream holds disk data, so keep it out of the repository. `upload:session` does not upload it yet and the Worker does not serve it, so it only works on a local server that serves `.build/disk/` under `/disk/`.
+
 ## Build for unios.run
 
 Use Node 24, pnpm and the local runtime files from the tested installation. Supply the directory containing `base.cpio` and `sdk-first-touch-e33fa0c/`. The builder copies named runtime files only. It also checks the upstream archives in `.build/open-sources/` or `UNIOS_SOURCE_CACHE`. On a fresh checkout, run `node experiments/hosted/source-package.mjs --inputs` for their filenames, download URLs and SHA-256 hashes. The prebuilt bundle below can be used without this cache.

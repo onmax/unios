@@ -1,6 +1,7 @@
 import { importFolder } from './import-folder.mjs';
 import { registerDiskWorker, restoreDisk, importRawDisk, mountChunkDirectory, mountHostedDisk, watchDownload } from './disk.mjs';
 import { sampleFrame } from './home-frame.mjs';
+import { streamMessage, unitBytes } from './disk-stream.mjs';
 
 const el = id => document.getElementById(id);
 const canvas = document.querySelector('canvas');
@@ -243,11 +244,17 @@ async function runDisk(operation) {
   let readyTimer = setTimeout(checkReady, 4000);
   let translations;
   try {
-    const config = { ...runtime, memoryMiB, diskId: disk.id, diskURL: disk.url };
+    const config = { ...runtime, memoryMiB, diskId: disk.id, diskURL: disk.url, sessionReadBytes: unitBytes };
     if (session) config.homeSession = async store => {
       const { openHomeSession } = await import('./home-session.mjs');
       let saved;
-      try { saved = await openHomeSession(session, 'idroid-' + disk.id, store, onDownload); }
+      try {
+        saved = await openHomeSession(session, 'idroid-' + disk.id, store, onDownload);
+        if (saved && session.stream) {
+          const url = new URL(`disk/${session.id}/${session.layout}/${session.stream}`, import.meta.url).href;
+          navigator.serviceWorker.controller.postMessage({ type: streamMessage, url });
+        }
+      }
       finally {
         if (!saved) {
           showCover('Starting iOS', firstBootNote);

@@ -105,7 +105,7 @@ const localPaths = [
   ...['boot.mjs', 'panel.mjs', 'keyboard.mjs', 'suspend.mjs', 'home-frame.mjs', 'app-bundle.mjs']
     .map(name => 'experiments/boot-ui/' + name),
   ...['index.html', 'hosted.mjs', 'site.css', '_headers', 'sources.html', 'build.mjs', 'source-package.mjs',
-    'translation-build.mjs', 'translation-cache.mjs', 'disk.mjs', 'disk-storage.mjs', 'disk-zstd.mjs', 'disk-range.mjs', 'home-session.mjs', 'sw.mjs', 'import-folder.mjs', 'source-README.md']
+    'translation-build.mjs', 'translation-cache.mjs', 'disk.mjs', 'disk-storage.mjs', 'disk-stream.mjs', 'disk-zstd.mjs', 'disk-range.mjs', 'home-session.mjs', 'sw.mjs', 'import-folder.mjs', 'source-README.md']
     .map(name => 'experiments/hosted/' + name),
 ];
 
