@@ -423,7 +423,10 @@ export async function boot(hostedConfig, options = new URLSearchParams(location.
           suspendButton.disabled = true;
           if (appButton) appButton.disabled = true;
           status.textContent = 'Saving guest memory…';
-          saving = store.save(vm, { sessionId: child.sessionId, root }, { dropCaches: options.has('capture') }).then(() => {
+          const capture = options.has('capture');
+          // Apps map about 1 GB of files that dropCaches cannot free. The kernel stops with an error once none are left.
+          const reclaimed = capture ? vm.exec('/bin/sh', ['-c', 'echo 2G > /sys/fs/cgroup/memory.reclaim'], { timeout: 120000 }) : undefined;
+          saving = Promise.resolve(reclaimed).then(() => store.save(vm, { sessionId: child.sessionId, root }, { dropCaches: capture })).then(() => {
             suspended = true;
           }, error => {
             appendLog('Suspend failed: ' + error.message + '\n');
