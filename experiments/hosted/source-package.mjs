@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { translationBundle } from './translation-build.mjs';
+import { clockSdkHash, hostedSdkHash, translationBundle } from './translation-build.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '../..');
@@ -88,7 +88,7 @@ const runtimeAssets = {
   'ikernel': ikernelBuild.normalizedSha256,
   'kernel.wasm': '02e6e2539cfb82c5dd017a073e4e2b5ee50a384fd2a1ba2f68c7e6cc015d027d',
   'base.cpio': '789b41840003ffb31c7d0581c3148325773a4fc69f9bdcca74cc0529e51cb43f',
-  'sdk/web.mjs': '7c7ac1d7ec3f8aa4012428e0aeb964df601c5e78832e7710580066af824ed501',
+  'sdk/web.mjs': hostedSdkHash,
   'sdk/_chunks/core.mjs': '955cc9bc1970d561c4d17ce37aa3d8d9ef1813cef623e3a3a28a044dd1899230',
   'sdk/_chunks/rolldown-runtime.mjs': '4b292861a6f77cc1c93684dd21d7538f51ab2bef9620069486d9869ca39f86d5',
   'sdk/_chunks/vk-host.mjs': '31144191d1f426a40633952cde4cca66d71a5c77cc34a6741b12bc51e058561e',
@@ -164,7 +164,8 @@ export async function packageSources({ runtime, out, idroid, unkernel, undroid,
     if (await digest(join(site, asset)) !== sha256) throw new Error('Unrecognized public runtime asset: ' + asset);
     if (asset === 'ikernel' || asset === 'kernel.wasm') continue;
     const original = asset.replace(/^sdk\//, 'sdk-first-touch-e33fa0c/');
-    if (await digest(join(runtime, original)) !== sha256) throw new Error('Runtime input checksum mismatch: ' + original);
+    const inputHash = asset === 'sdk/web.mjs' ? clockSdkHash : sha256;
+    if (await digest(join(runtime, original)) !== inputHash) throw new Error('Runtime input checksum mismatch: ' + original);
   }
 
   const translationAssets = {};

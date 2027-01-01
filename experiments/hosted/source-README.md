@@ -50,7 +50,7 @@ The served `kernel.wasm` has SHA-256 `02e6e2539cfb82c5dd017a073e4e2b5ee50a384fd2
 
 ## Browser SDK and base initramfs
 
-The SDK uses Unkernel `0.3.0-261208-e33fa0c`. Its source, JavaScript build configuration, dependencies and notices are under `upstream/unkernel`. The local clock generator modifies the release's browser distribution with a default guest clock rate of 1. The release also embeds the `base.cpio` used by Undroid. The following commands reproduced the five served SDK files and `base.cpio` byte for byte. [Pinned npm release](https://registry.npmjs.org/unkernel/-/unkernel-0.3.0-261208-e33fa0c.tgz)
+The SDK uses Unkernel `0.3.0-261208-e33fa0c`. Its source, JavaScript build configuration, dependencies and notices are under `upstream/unkernel`. The local clock generator modifies the release's browser distribution with a default guest clock rate of 1. The hosted build limits the primary worker's cache of read-only hosted disk blocks to 256 MiB plus outstanding reads. The release also embeds the `base.cpio` used by Undroid. The following commands reproduced the five served SDK files and `base.cpio` byte for byte. [Pinned npm release](https://registry.npmjs.org/unkernel/-/unkernel-0.3.0-261208-e33fa0c.tgz)
 
 ```sh
 set -e
@@ -62,6 +62,11 @@ printf '%s  %s\n' 0b150f2c66cba963174b7a90ff82a08b4a1e536b022313e19a893f5f78a249
 tar -xzf "$sdk/unkernel.tgz" -C "$sdk"
 python3 unios/experiments/launchd/first-boot/clock/generate.py "$sdk/browser" \
   --dist "$sdk/package/dist" --rate 1
+node --input-type=module - "$sdk/browser/web.mjs" <<'JS'
+import { readFileSync, writeFileSync } from 'node:fs';
+import { hostedSdk } from './unios/experiments/hosted/translation-build.mjs';
+writeFileSync(process.argv[2], hostedSdk(readFileSync(process.argv[2], 'utf8')));
+JS
 node --input-type=module - "$sdk/package/dist/unkernel.wasm" "$sdk/base.cpio" <<'JS'
 import { readFileSync, writeFileSync } from 'node:fs';
 const wasm = await WebAssembly.compile(readFileSync(process.argv[2]));

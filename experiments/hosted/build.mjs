@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { packageSources, sourceAssetNames } from './source-package.mjs';
-import { translationAssets, translationBundle } from './translation-build.mjs';
+import { hostedSdk, translationAssets, translationBundle } from './translation-build.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '../..');
@@ -39,7 +39,9 @@ for (const name of await readdir(out, { recursive: true })) {
 
 const runtimeHash = createHash('sha256');
 for (const [name, src] of files) {
-  await copyFile(src, join(out, name));
+  if (name === 'sdk/web.mjs') await writeFile(join(out, name), hostedSdk(await readFile(src, 'utf8')));
+  else await copyFile(src, join(out, name));
+  // The host cache isn't part of a suspended guest. Keep the original runtime pin.
   if (name === 'base.cpio' || name.startsWith('sdk/')) runtimeHash.update(await readFile(src));
 }
 for (const [asset, archive] of [['ikernel', 'hosted-ikernel.gz'], ['kernel.wasm', 'xtlb-kernel.wasm.gz']]) {

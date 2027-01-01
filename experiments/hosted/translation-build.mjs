@@ -19,10 +19,47 @@ function once(source, before, after) {
 
 export const translationAssets = ['sdk/translation-sdk.mjs', 'sdk/translation-primary.mjs', 'sdk/translation-secondary.mjs'];
 
-export function translationBundle(sdk) {
-  if (createHash('sha256').update(sdk).digest('hex') !== '7c7ac1d7ec3f8aa4012428e0aeb964df601c5e78832e7710580066af824ed501') {
+export const clockSdkHash = '7c7ac1d7ec3f8aa4012428e0aeb964df601c5e78832e7710580066af824ed501';
+export const hostedSdkHash = 'db4dea1d095ab529a4720426eb399124a43cd46738e6bf750b1c0689812caf31';
+
+export function hostedSdk(sdk) {
+  if (createHash('sha256').update(sdk).digest('hex') !== clockSdkHash) {
     throw new Error('Expected the pinned clock-patched browser SDK');
   }
+  const main = takeWorker(sdk, 'inlineWorkerUrl(');
+  // The hosted disk is immutable and already cached by the service worker.
+  // Keep the worker's recent reads, plus any ranges still waiting for assembly.
+  const reader = `
+    #reads = new Set();
+    #trim() {
+      const limit = 256 * 1024 * 1024 / this.chunkSize;
+      if (this.chunks.size <= limit || !this.url.includes('?disk=hosted-')) return;
+      outer: for (const key of this.chunks.keys()) {
+        for (const [first, last] of this.#reads) {
+          if (first <= key && key <= last) continue outer;
+        }
+        this.chunks.delete(key);
+        if (this.chunks.size <= limit) break;
+      }
+    }
+    read(offset, length) {
+      const result = this.#read(offset, length);
+      if (!(result instanceof Promise)) return result;
+      const range = [Math.floor(offset / this.chunkSize), Math.floor((offset + length - 1) / this.chunkSize)];
+      this.#reads.add(range);
+      return result.finally(() => {
+        this.#reads.delete(range);
+        this.#trim();
+      });
+    }
+  `;
+  let worker = once(main.code, 'read(e,t){let n=this.chunkSize,', reader + '#read(e,t){let n=this.chunkSize,');
+  worker = once(worker, 'this.chunks.set(e,t)', 'this.chunks.set(e,t);this.#trim()');
+  return main.replace('inlineWorkerUrl(' + JSON.stringify(worker) + ')');
+}
+
+export function translationBundle(sdk) {
+  if (createHash('sha256').update(sdk).digest('hex') !== hostedSdkHash) sdk = hostedSdk(sdk);
   const main = takeWorker(sdk, 'inlineWorkerUrl(');
   const child = takeWorker(main.code, 'Bd(');
   const preamble = "import { workerTranslations } from '../translation-cache.mjs';\nconst translations = workerTranslations();\n";

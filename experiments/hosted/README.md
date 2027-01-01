@@ -39,6 +39,7 @@ Use Node 24, pnpm and the local runtime files from the tested installation. Supp
 ```sh
 pnpm install --frozen-lockfile
 pnpm build:hosted "$UNIOS_RUNTIME"
+node experiments/hosted/disk-cache-test.mjs .build/site/sdk/web.mjs
 pnpm check:hosted
 ```
 
